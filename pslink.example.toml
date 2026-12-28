@@ -1,0 +1,5 @@
+# 将回环地址替换为主机的局域网 IPv4。实际配置请保存为 ps5.local.toml。
+host = "127.0.0.1"
+port = 8888
+root = "/data/ps5-link"
+timeout = 30
