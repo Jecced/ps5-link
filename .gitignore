@@ -1,0 +1,26 @@
+# 本地配置、凭据和测试数据
+.env
+.env.*
+!.env.example
+*.local.toml
+secrets/
+pairing.json
+*.key
+*.pem
+*.p12
+*.pfx
+/backups/
+/saves/
+/logs/
+*.log
+*.sav
+*.zip
+
+# 构建输出和编辑器配置
+/target/
+/dist/
+node_modules/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
