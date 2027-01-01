@@ -1,8 +1,8 @@
 # PS5 Link
 
-PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.2 由 PS5 上的一个应用和一份跨平台 Skill 组成。Windows 和 P330 使用相同的三个文件，只需要给 AI 一个 `IP:端口`。不需要 PS5Upload、额外的桌面客户端、常驻代理或 MCP 服务。
+PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.3 由 PS5 上的一个应用和一份跨平台 Skill 组成。Windows 和 P330 使用相同的三个文件，只需要给 AI 一个 `IP:端口`。不需要 PS5Upload、额外的桌面客户端、常驻代理或 MCP 服务。
 
-> **v0.5.2 的变更命令立即执行。** 主机程序与 Skill 必须同步更新。普通游戏数据上传遇到同名文件会自动备份并替换。只想新建时请加 `--new-only`。见[本版验证记录](docs/verification-v0.5.2.md)和[上版真机记录](docs/verification-v0.5.1.md)。
+> **v0.5.3 的变更命令立即执行。** 主机程序与 Skill 必须同步更新。普通游戏数据上传遇到同名文件会自动备份并替换。只想新建时请加 `--new-only`。见[本版验证记录](docs/verification-v0.5.3.md)和[上版真机记录](docs/verification-v0.5.2.md)。
 
 ## 运行条件
 
@@ -13,7 +13,7 @@ PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.2 由 PS5 上的一个
 
 ## 第一次使用
 
-把 `PS5-Link-Skill-v0.5.2.zip` 中的 `ps5-link` 整个目录放入 AI 已使用的技能目录。仓库内对应 [skills/ps5-link](skills/ps5-link/SKILL.md)。主机程序和开发工具都不需要复制到电脑的技能目录。
+把 `PS5-Link-Skill-v0.5.3.zip` 中的 `ps5-link` 整个目录放入 AI 已使用的技能目录。仓库内对应 [skills/ps5-link](skills/ps5-link/SKILL.md)。主机程序和开发工具都不需要复制到电脑的技能目录。
 
 ```text
 ps5-link/
@@ -59,6 +59,12 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 ## 导出到电脑
 
 `game export 标题 新文件.zip` 将标题下可访问的普通游戏数据目录按原结构导出，可用 `--root` 选择单个位置。该范围不含系统安装区。用 `save backups --title 标题` 查询已有快照，再用 `save export 快照编号 新文件.zip` 单独导出存档。两个命令都在当前电脑写入文件，校验后发布，不覆盖已有 ZIP。见 [导出说明](skills/ps5-link/SKILL.md#导出游戏目录和存档到电脑)。
+
+## 续传与日志快照
+
+上传中断后，在同一来源地址重新执行相同的 `file put`。主机根据目标、大小、摘要及上传选项匹配任务，客户端校验已传部分后从中断位置继续。`resumed_bytes` 显示复用的字节数。`file upload-status` 查看当前进度。要改传其他文件，用 `file cancel 原远程路径` 立即释放本机任务。服务重启或任务空闲超过 300 秒后需要从头传。若最后一次提交回执丢失，先用 `file verify` 检查目标。
+
+`file get /data/示例/run.log 本地新文件.log --snapshot` 只取请求开始时已有的字节，保留原始编码和末尾未写完的行。下载过程中可继续追加。若轮转导致文件身份变化、读取不完整或摘要不匹配，客户端丢弃临时副本。普通下载仍校验完整源文件。
 
 ## 自定义数据目录
 
@@ -112,4 +118,4 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 
 ## 开发与验证
 
-参见[架构和构建](docs/design.md)、[测试矩阵](docs/verification-v0.5.2.md)和[贡献流程](CONTRIBUTING.md)。源仓库的 `docs/v0.1.0.md` 保留了旧版 Rust 文件工具说明。v0.5.2 的 Skill 不依赖该工具。
+参见[架构和构建](docs/design.md)、[测试矩阵](docs/verification-v0.5.3.md)和[贡献流程](CONTRIBUTING.md)。源仓库的 `docs/v0.1.0.md` 保留了旧版 Rust 文件工具说明。v0.5.3 的 Skill 不依赖该工具。

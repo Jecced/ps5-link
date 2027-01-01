@@ -8,6 +8,7 @@ typedef struct {
     uint32_t peer;
     uint64_t size, offset;
     mode_t mode, previous_mode;
+    bool explicit_mode, upsert, replace;
     time_t updated;
     struct stat parent;
 } Upload;
@@ -773,7 +774,9 @@ static bool log_anchor(int fd, off_t end, char out[65]) {
 
 static J *log_chunk(Request *r, const char *path) {
     uint64_t off, limit;
-    if (!amount(r->body, "offset", &off) || !amount(r->body, "limit", &limit) || limit > CHUNK)
+    if (IS(r->path, API "file/log-snapshot"))
+        off = limit = 0;
+    else if (!amount(r->body, "offset", &off) || !amount(r->body, "limit", &limit) || limit > CHUNK)
         return error_msg("input", "无效的日志偏移或窗口");
     struct stat st, now;
     if (lstat(path, &st)) {
@@ -793,6 +796,19 @@ static J *log_chunk(Request *r, const char *path) {
     char before[65], after[65], id[65], info[96];
     snprintf(info, sizeof(info), "%ju:%ju", (uintmax_t)now.st_dev, (uintmax_t)now.st_ino);
     digest(info, strlen(info), id);
+    if (IS(r->path, API "file/log-snapshot")) {
+        char hash[65];
+        bool ok = (uint64_t)now.st_size <= MAX_FILE && prefix_digest(fd, (uint64_t)now.st_size, hash);
+        close(fd);
+        if (!ok)
+            return error_msg("stale", "日志过大或读取时已截断，无法生成快照摘要");
+        J *out = success("file/log-snapshot");
+        STR(out, "name", strval(r->body, "name"));
+        STR(out, "sha256", hash);
+        STR(out, "id", id);
+        NUM(out, "bytes", (double)now.st_size);
+        return out;
+    }
     const char *expected = strval(r->body, "id");
     if (off > (uint64_t)now.st_size || (*expected && !IS(id, expected)) ||
         !log_anchor(fd, (off_t)off, before) || (*anchor && !IS(anchor, before))) {
@@ -837,6 +853,60 @@ void close_upload(void) {
 static bool expired(void) {
     time_t now = time(NULL);
     return now < transfer.updated || now - transfer.updated > 300;
+}
+
+/* 任务标记用于有条件取消，不把分段写入凭据放进查询结果。 */
+static void upload_marker(char marker[65]) {
+    digest(transfer.token, strlen(transfer.token), marker);
+}
+static J *upload_status(Request *r) {
+    J *out = success("file/upload-status");
+    bool active = *transfer.token && !expired();
+    BOOL(out, "active", active);
+    if (!active)
+        return out;
+    BOOL(out, "owned", transfer.peer == r->peer);
+    if (transfer.peer == r->peer) {
+        char marker[65];
+        upload_marker(marker);
+        STR(out, "task", marker);
+        STR(out, "name", transfer.name);
+        STR(out, "sha256", transfer.expected);
+        NUM(out, "bytes", (double)transfer.size);
+        NUM(out, "offset", (double)transfer.offset);
+    }
+    return out;
+}
+static J *resume_upload(Request *r) {
+    J *b = r->body;
+    const char *mode = strval(b, "mode");
+    uint64_t size;
+    if (r->peer != transfer.peer || !IS(strval(b, "name"), transfer.name) || !amount(b, "bytes", &size) ||
+        size != transfer.size || !IS(strval(b, "sha256"), transfer.expected) ||
+        (ITEM(b, "mode") != NULL) != transfer.explicit_mode ||
+        (transfer.explicit_mode && (!valid_mode(mode) || strtoul(mode, NULL, 8) != transfer.mode)) ||
+        (ITEM(b, "upsert") != NULL) != transfer.upsert || (transfer.upsert && !TRUEVAL(ITEM(b, "upsert"))) ||
+        (ITEM(b, "replace") != NULL) != transfer.replace ||
+        (transfer.replace && !TRUEVAL(ITEM(b, "replace"))) ||
+        ((*transfer.previous && !transfer.upsert && !transfer.replace)
+             ? !IS(strval(b, "previous"), transfer.previous)
+             : ITEM(b, "previous") != NULL))
+        return error_msg("busy", "另有上传任务，使用 file upload-status 查看进度");
+    char prefix[65], token[33];
+    if (!safe_dir(ROOT) || !file_digest(transfer.stage, prefix, &size) || size != transfer.offset) {
+        close_upload();
+        return error_msg("mismatch", "暂存长度异常，任务已释放");
+    }
+    if (!random_hex(token))
+        return error_msg("io", "无法恢复上传任务");
+    memcpy(transfer.token, token, sizeof(token));
+    transfer.updated = time(NULL);
+    J *out = success("file/begin");
+    STR(out, "upload", transfer.token);
+    STR(out, "prefix_sha256", prefix);
+    NUM(out, "offset", (double)transfer.offset);
+    NUM(out, "chunk", CHUNK);
+    return out;
 }
 
 static J *begin(Request *r, const char *name, const char *path, bool ready) {
@@ -887,8 +957,14 @@ static J *begin(Request *r, const char *name, const char *path, bool ready) {
         return error_msg("io", "无法建立文件工作区");
     if (*transfer.token)
         close_upload();
-    Upload next = {
-        .peer = r->peer, .size = size, .updated = time(NULL), .mode = mode, .previous_mode = previous_mode};
+    Upload next = {.peer = r->peer,
+                   .size = size,
+                   .updated = time(NULL),
+                   .mode = mode,
+                   .previous_mode = previous_mode,
+                   .explicit_mode = *raw_mode != 0,
+                   .upsert = upsert,
+                   .replace = ITEM(r->body, "replace") != NULL};
     if (!random_hex(next.token) ||
         !path_format(next.stage, sizeof(next.stage), ROOT "/.part-%s", next.token) ||
         !store_new(next.stage, "", 0))
@@ -899,6 +975,7 @@ static J *begin(Request *r, const char *name, const char *path, bool ready) {
     memcpy(next.name, name, strlen(name) + 1);
     transfer = next;
     J *out = success("file/begin");
+    NUM(out, "offset", 0);
     STR(out, "upload", next.token);
     NUM(out, "chunk", CHUNK);
     return out;
@@ -1121,7 +1198,7 @@ static J *upload_request(Request *r, bool finish, bool ready) {
     J *result = NULL;
     bool started = false;
     if (!finish && *transfer.token && !expired())
-        return error_msg("busy", "已有文件正在上传");
+        return resume_upload(r);
     if (finish && transfer.offset != transfer.size)
         return error_msg("conflict", "尚未上传完整文件");
     result = prepare_parent(&parent, name, finish ? 0300 : 0100, finish ? &transfer.parent : NULL);
@@ -1167,6 +1244,19 @@ J *file_api(Request *r) {
         PUT(out, "files", ARR());
         return out;
     }
+    if (IS(r->path, API "file/upload-status"))
+        return upload_status(r);
+    if (IS(r->path, API "file/cancel") && ITEM(r->body, "task")) {
+        char marker[65];
+        uint64_t offset;
+        upload_marker(marker);
+        if (!*transfer.token || r->peer != transfer.peer || !IS(strval(r->body, "task"), marker) ||
+            !IS(strval(r->body, "name"), transfer.name) || !amount(r->body, "offset", &offset) ||
+            offset != transfer.offset)
+            return error_msg("conflict", "任务或进度已变化，未取消");
+        close_upload();
+        return success("file/cancel");
+    }
     if (IS(r->path, API "file/begin"))
         return upload_request(r, false, state == 1);
     if (IS(r->path, API "file/part") || IS(r->path, API "file/commit") || IS(r->path, API "file/cancel")) {
@@ -1187,7 +1277,7 @@ J *file_api(Request *r) {
     const char *name = strval(r->body, "name");
     if (!path_for(path, name))
         return error_msg("input", "请提供工作区文件名或有效的普通数据绝对路径");
-    if (IS(r->path, API "file/read-log"))
+    if (IS(r->path, API "file/read-log") || IS(r->path, API "file/log-snapshot"))
         return log_chunk(r, path);
     if (IS(r->path, API "file/info"))
         return metadata(path, name);

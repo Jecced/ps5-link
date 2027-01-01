@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 from fixture import Failure, Fixture, GAME, TITLE, NEW, INITIAL, UPDATED, SKILL, BASE_ORDER, REPO
@@ -83,7 +84,7 @@ class FullFlow(unittest.TestCase):
                 path.unlink()
 
     def test_01_health_and_game(self):
-        self.assertEqual(self.call("health")["version"], "0.5.2")
+        self.assertEqual(self.call("health")["version"], "0.5.3")
         services = self.call("services")
         self.assertTrue(services["payload_manager"] and services["game_library"])
         self.assertEqual([x["title"] for x in self.call("game", "list")["games"]], [TITLE])
@@ -698,6 +699,106 @@ class FullFlow(unittest.TestCase):
         result = self.execute("file", "put", path.name, path)
         self.assertEqual(result["publish"], "exclusive_copy")
         self.assertEqual((self.fixture.state / "files" / path.name).read_bytes(), path.read_bytes())
+
+    def test_07_resume(self):
+        src = self.fixture.base / "resume.src"
+        data = os.urandom(535421)
+        src.write_bytes(data)
+        raw = {"name": "resume.bin", "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+               "mode": "0640"}
+        token = self.client.call("file/begin",raw)["upload"]
+        self.client.call("file/part",{"upload":token,"offset":0,"data":data[:12345].hex()})
+        state = self.call("file","upload-status")
+        self.assertEqual(state["offset"],12345)
+        self.assertNotIn("upload",state)
+        self.assertNotIn("task",state)
+        for key, value in (("mode","0600"),("name","other"),("sha256","0"*64),("bytes",123)):
+            self.rejected("file/begin",{**raw,key:value},"busy")
+        self.call("file","cancel","wrong",code=4)
+        resumed = self.call("file","put",raw["name"],src,"--mode","640")
+        self.assertEqual(resumed["resumed_bytes"],12345)
+        self.assertEqual((self.fixture.state/"files"/raw["name"]).read_bytes(),data)
+        self.assertFalse(self.call("file","upload-status")["active"])
+
+    def test_07_cancel_and_stale(self):
+        raw = {"name":"cancel.bin","bytes":3,"sha256":hashlib.sha256(b"abc").hexdigest()}
+        token = self.client.call("file/begin",raw)["upload"]
+        status = self.client.call("file/upload-status")
+        cancel = {k:status[k] for k in ("name","task","offset")}
+        self.client.call("file/part",{"upload":token,"offset":0,"data":"61"})
+        self.rejected("file/cancel",cancel,"conflict")
+        new = self.client.call("file/begin",raw)
+        self.assertNotEqual(new["upload"],token)
+        self.rejected("file/cancel",{"upload":token},"conflict")
+        self.assertEqual(self.call("file","cancel","cancel.bin")["action"],"file/cancel")
+        self.assertFalse(self.call("file","upload-status")["active"])
+        self.assertFalse(list((self.fixture.state/"files").glob(".part-*")))
+
+    def test_07_prefix_corrupt(self):
+        src = self.fixture.base/"bad-prefix"
+        src.write_bytes(b"abc")
+        raw = {"name":"corrupt.bin","bytes":3,"sha256":hashlib.sha256(b"abc").hexdigest()}
+        token = self.client.call("file/begin",raw)["upload"]
+        self.client.call("file/part",{"upload":token,"offset":0,"data":"ff"})
+        with self.assertRaises(Failure) as exc:
+            self.client.push(src,raw["name"])
+        self.assertEqual(exc.exception.data["code"],"mismatch")
+        self.assertFalse(self.call("file","upload-status")["active"])
+        self.assertFalse((self.fixture.state/"files"/raw["name"]).exists())
+
+    def test_07_lost_receipt(self):
+        src = self.fixture.base/"lost"
+        src.write_bytes(os.urandom(300000))
+        send = self.client.call
+        for accepted in (True, False):
+            seen = []
+            def drop_first(route, body=None):
+                if route == "file/part" and not seen:
+                    seen.append(body["offset"])
+                    if accepted:
+                        send(route,body)
+                    raise Failure("uncertain","模拟断线")
+                return send(route,body)
+            with patch.object(self.client,"call",side_effect=drop_first):
+                result = self.client.push(src,"lost-"+str(accepted))
+            self.assertTrue(result["verified"])
+            self.assertEqual(seen,[0])
+
+    def test_07_log_snapshot(self):
+        folder = self.fixture.base/"data/live-snapshot"
+        folder.mkdir()
+        source = folder/"run.log"
+        name = "/data/live-snapshot/run.log"
+        data = os.urandom(530743)
+        send = self.client.call
+        for mode in ("append","truncate","rotate","rewrite"):
+            source.write_bytes(data)
+            dest = self.fixture.base/("snapshot-"+mode)
+            def mutate(route,body=None):
+                result = send(route,body)
+                if route == "file/read-log" and body["offset"] == 0:
+                    if mode == "append":
+                        with source.open("ab") as stream:
+                            stream.write(b"new"*10000)
+                    elif mode == "truncate":
+                        source.write_bytes(b"x")
+                    else:
+                        if mode == "rotate":
+                            source.rename(folder/"run.log.1")
+                        source.write_bytes(b"X"*len(data))
+                return result
+            with patch.object(self.client,"call",side_effect=mutate):
+                if mode == "append":
+                    self.assertTrue(self.client.pull(name,dest,snapshot=True)["verified"])
+                    self.assertEqual(dest.read_bytes(),data)
+                else:
+                    with self.assertRaises(Failure):
+                        self.client.pull(name,dest,snapshot=True)
+                    self.assertFalse(dest.exists())
+        source.write_bytes(b"")
+        dest = self.fixture.base/"empty-snapshot"
+        self.assertTrue(self.call("file","get",name,dest,"--snapshot")["snapshot"])
+        self.assertEqual(dest.read_bytes(),b"")
 
     def test_07b_incomplete_file(self):
         raw = {"name": "partial.bin", "bytes": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}

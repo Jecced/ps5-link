@@ -25,7 +25,7 @@
 #include "cJSON.h"
 #include "sha-256.h"
 
-#define VERSION "0.5.2"
+#define VERSION "0.5.3"
 #define API "/v1/"
 #define PORT_DEFAULT 9230
 #ifdef PSL_TEST
@@ -87,6 +87,7 @@ bool store_new(const char *path, const void *data, size_t size);
 bool store_json(const char *path, J *value);
 J *read_json(const char *path);
 void digest(const void *p, size_t n, char out[65]);
+bool prefix_digest(int fd, uint64_t length, char hash[65]);
 bool fd_digest(int fd, char hash[65], uint64_t *size);
 bool file_digest(const char *p, char hash[65], uint64_t *size);
 bool copy_verify(const char *from, const char *to, const char *expected);

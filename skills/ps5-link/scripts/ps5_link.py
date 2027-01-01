@@ -150,8 +150,8 @@ class Link:
         require(result.get("service") == "ps5-link" and type(result.get("api")) is int
                 and result["api"] == 1 and type(result.get("simulation", False)) is bool
                 and result.get("single_endpoint") is True
-                and result.get("port") == self.port and result.get("version") == "0.5.2",
-                "对端并非兼容的 PS5 Link v0.5.2", "version")
+                and result.get("port") == self.port and result.get("version") == "0.5.3",
+                "对端并非兼容的 PS5 Link v0.5.3", "version")
         self.simulation = result.get("simulation", False)
         return result
 
@@ -236,20 +236,22 @@ class Link:
     def log_scope(self, name: str) -> str:
         return hashlib.sha256(canonical([self.address, self.simulation, name])).hexdigest()[:24]
 
+    def log_part(self, path, offset=0, limit=0, identity="", anchor=""):
+        reply = self.call("file/read-log", {"name": path, "offset": offset, "limit": limit,
+                                            "id": identity, "anchor": anchor})
+        require(reply.get("offset") == offset and type(reply.get("bytes")) is int
+                and reply["bytes"] >= offset and HASH.fullmatch(str(reply.get("id")))
+                and HASH.fullmatch(str(reply.get("anchor")))
+                and isinstance(reply.get("data"), str) and re.fullmatch("[0-9a-f]*", reply["data"])
+                and len(reply["data"]) == 2 * min(limit, reply["bytes"] - offset),
+                "主机日志回执异常", "service")
+        return reply
+
     def follow(self, name: str, cursor: str | None, lines: int = 80) -> dict:
         """从上次交付的字节位置读取，完整行才会推进游标。"""
         require(1 <= lines <= 4000, "行数范围 1 到 4000")
         scope = self.log_scope(name)
-        def part(path, offset=0, limit=0, identity="", anchor=""):
-            reply = self.call("file/read-log", {"name": path, "offset": offset, "limit": limit,
-                                                "id": identity, "anchor": anchor})
-            require(reply.get("offset") == offset and type(reply.get("bytes")) is int
-                    and reply["bytes"] >= offset and HASH.fullmatch(str(reply.get("id")))
-                    and HASH.fullmatch(str(reply.get("anchor")))
-                    and isinstance(reply.get("data"), str) and re.fullmatch("[0-9a-f]*", reply["data"])
-                    and len(reply["data"]) == 2 * min(limit, reply["bytes"] - offset),
-                    "主机日志回执异常", "service")
-            return reply
+        part = self.log_part
 
         def probe(path):
             try:
@@ -445,6 +447,34 @@ class Link:
         return {"ok": True, "action": "game/" + action, "title": title, "simulation": self.simulation,
                 **({"roots": roots} if action == "data" else {"files": logs})}
 
+    def cancel_upload(self, name: str) -> dict:
+        status = self.call("file/upload-status")
+        if status.get("active") is False:
+            return {"ok": True, "action": "unchanged", "simulation": self.simulation}
+        require(status.get("owned") is True and status.get("name") == name
+                and HASH.fullmatch(str(status.get("task"))) and type(status.get("offset")) is int,
+                "未找到本机对应路径的上传任务", "conflict")
+        return self.call("file/cancel", {key: status[key] for key in ("name", "task", "offset")})
+
+    def upload_part(self, token: str, offset: int, data: bytes) -> int:
+        params = {"upload": token, "offset": offset, "data": data.hex()}
+        end = offset + len(data)
+        try:
+            reply = self.call("file/part", params)
+        except Failure as exc:
+            if exc.data["code"] != "uncertain":
+                raise
+            # 回执丢失时，先核对原任务和实际写入位置。绝不重试提交。
+            status = self.call("file/upload-status")
+            if (status.get("task") != hashlib.sha256(token.encode("ascii")).hexdigest()
+                    or status.get("owned") is not True or status.get("offset") not in (offset, end)):
+                raise
+            if status["offset"] == end:
+                return end
+            reply = self.call("file/part", params)
+        require(reply.get("offset") == end, "远程暂存位置不一致", "mismatch")
+        return end
+
     def push(self, file: Path, name: str, previous: str | bool | None = None,
              mode: str | None = None, *, upsert: bool = False, source_sha: str | None = None) -> dict:
         size, digest = sha_file(file)
@@ -466,19 +496,29 @@ class Link:
         upload = start.get("upload", "")
         require(isinstance(upload, str) and SNAPSHOT.fullmatch(upload) and start.get("chunk") == CHUNK,
                 "未取得有效的上传回执", "service")
-        offset = 0
+        offset = resumed = start.get("offset")
         try:
+            require(type(offset) is int and 0 <= offset <= size, "恢复位置无效", "mismatch")
             with file.open("rb") as stream:
+                if offset:
+                    prefix = hashlib.sha256()
+                    left = offset
+                    while left:
+                        data = stream.read(min(left, CHUNK))
+                        require(data, "本地文件已缩短", "mismatch")
+                        prefix.update(data)
+                        left -= len(data)
+                    require(prefix.hexdigest() == start.get("prefix_sha256"),
+                            "暂存内容与本地前缀不一致，未发布", "mismatch")
                 while data := stream.read(CHUNK):
-                    result = self.call("file/part", {"upload": upload, "offset": offset, "data": data.hex()})
-                    offset += len(data)
-                    require(result.get("offset") == offset, "远程暂存位置不一致", "mismatch")
+                    offset = self.upload_part(upload, offset, data)
             require(offset == size and sha_file(file) == (size, digest), "传输期间本地文件发生变化", "mismatch")
-        except (OSError, Failure):
-            try:
-                self.call("file/cancel", {"upload": upload})
-            except Failure:
-                pass
+        except Failure as exc:
+            if exc.data["code"] == "mismatch":
+                try:
+                    self.call("file/cancel", {"upload": upload})
+                except Failure:
+                    pass
             raise
         done = self.call("file/commit", {"upload": upload})
         require((done.get("bytes"), done.get("sha256")) == (size, digest), "远端校验不一致", "mismatch")
@@ -486,11 +526,14 @@ class Link:
         require(isinstance(target, str) and re.fullmatch(r"0[0-7]{3}", target)
                 and done.get("mode") == target and done.get("name") == name,
                 "上传权限回执与目标不一致，请用 file stat 回查", "uncertain")
-        return {**done, "action": "file/put", "verified": True}
+        return {**done, "action": "file/put", "verified": True, "resumed_bytes": resumed}
 
-    def pull(self, name: str, path: Path) -> dict:
+    def pull(self, name: str, path: Path, snapshot: bool = False) -> dict:
         require(not path.exists() and not path.is_symlink() and path.parent.is_dir(), "请指定现有目录内的新文件名")
-        info = self.call("file/info", {"name": name})
+        info = self.call("file/log-snapshot" if snapshot else "file/info", {"name": name})
+        if snapshot:
+            require(info.get("name") == name and HASH.fullmatch(str(info.get("id"))),
+                    "日志快照回执无效", "service")
         size = info.get("bytes")
         require(type(size) is int and 0 <= size <= 256 * 1024**3, "无效的文件长度", "service")
         require(isinstance(info.get("sha256"), str) and HASH.fullmatch(info["sha256"]),
@@ -501,7 +544,12 @@ class Link:
         try:
             with stage:
                 while offset < size:
-                    result = self.call("file/get", {"name": name, "offset": offset})
+                    if snapshot:
+                        result = self.log_part(name, offset, min(CHUNK, size-offset), info["id"])
+                        require(result["id"] == info["id"] and result["bytes"] >= size,
+                                "日志已轮转或截断", "stale")
+                    else:
+                        result = self.call("file/get", {"name": name, "offset": offset})
                     data = bytes.fromhex(result.get("data", ""))
                     require(result.get("offset") == offset and 0 < len(data) <= min(CHUNK, size-offset),
                             "下载中断或分段位置不一致", "mismatch")
@@ -509,12 +557,13 @@ class Link:
                     offset += len(data)
                 stage.flush()
                 os.fsync(stage.fileno())
-            require(sha_file(temporary) == (size, info["sha256"]) and self.call("file/info", {"name": name}) == info,
+            require(sha_file(temporary) == (size, info["sha256"])
+                    and (snapshot or self.call("file/info", {"name": name}) == info),
                     "下载期间源文件发生变化，未发布副本", "mismatch")
             os.link(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
-        return {**info, "action": "file/get", "verified": True}
+        return {**info, "action": "file/get", "verified": True, "snapshot": snapshot}
 
 
 EXPORT_ROOTS = {"homebrew": "/data/homebrew", "games": "/data/games", "data": "/data"}
@@ -797,7 +846,7 @@ def switch_build(client: Link, source: Path) -> dict:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.2")
+    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.3")
     p.add_argument("--ps5", default=os.environ.get("PS5_LINK"), metavar="IP:PORT")
     p.add_argument("--timeout", type=int, default=60)
     groups = p.add_subparsers(dest="group", required=True)
@@ -905,6 +954,8 @@ def parser() -> argparse.ArgumentParser:
             cmd.add_argument("--lines", type=int, default=80)
     files.add_parser("list").add_argument("path", nargs="?")
     files.add_parser("info").add_argument("name")
+    files.add_parser("upload-status", help="查询上传任务和已接收字节数")
+    files.add_parser("cancel", help="取消本机指定路径的未完成上传").add_argument("name")
     files.add_parser("stat", help="查看普通文件或游戏数据目录的权限").add_argument("name")
     delete = files.add_parser("delete", help="立即永久删除单个文件或空目录，递归删除须指定 -R")
     delete.add_argument("name")
@@ -925,6 +976,8 @@ def parser() -> argparse.ArgumentParser:
         cmd = files.add_parser(action)
         cmd.add_argument("name")
         cmd.add_argument("local", type=Path)
+        if action == "get":
+            cmd.add_argument("--snapshot", action="store_true", help="按开始时的长度下载持续追加的日志")
         if action == "put":
             cmd.add_argument("--mode", type=parsed(re.compile(r"0?[0-7]{3}"), "权限示例 0644 或 755"),
                              help="上传后文件的八进制权限。新建默认 0600，替换默认继承原权限")
@@ -1132,8 +1185,14 @@ def run(args: argparse.Namespace) -> dict:
             upsert = (not args.new_only and args.replace is None and args.name.startswith("/")
                       and args.name.rsplit("/", 1)[-1].lower() != "eboot.bin")
             return client.push(args.local, args.name, args.replace, args.mode, upsert=upsert)
+        if action == "upload-status":
+            result = client.call("file/upload-status")
+            result.pop("task", None)
+            return result
+        if action == "cancel":
+            return client.cancel_upload(args.name)
         if action == "get":
-            return client.pull(args.name, args.local)
+            return client.pull(args.name, args.local, args.snapshot)
         info = client.call("file/info", {"name": args.name})
         require(sha_file(args.local) == (info.get("bytes"), info.get("sha256")), "文件校验不一致", "mismatch")
         return {**info, "action": "file/verify", "verified": True}

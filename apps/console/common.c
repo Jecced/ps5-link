@@ -161,25 +161,37 @@ bool fd_digest(int fd, char hash[65], uint64_t *size) {
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size < 0)
         return false;
-    off_t expected = st.st_size;
+    uint64_t expected = (uint64_t)st.st_size;
+    unsigned char extra;
+    if (!prefix_digest(fd, expected, hash) || read(fd, &extra, 1) != 0)
+        return false;
+    if (size)
+        *size = expected;
+    return true;
+}
+
+/* 只读取开始时选取的长度。文件追加时也能在固定位置结束。 */
+bool prefix_digest(int fd, uint64_t length, char hash[65]) {
     struct Sha_256 state;
     uint8_t raw[32];
     sha_256_init(&state, raw);
     size_t chunk = 256 * 1024;
     uint8_t *buf = malloc(chunk);
-    uint64_t count = 0;
-    ssize_t n = -1;
-    while (buf && (n = read(fd, buf, chunk)) > 0) {
+    if (!buf)
+        return false;
+    while (length) {
+        size_t wanted = length < chunk ? (size_t)length : chunk;
+        ssize_t n = read(fd, buf, wanted);
+        if (n <= 0) {
+            free(buf);
+            return false;
+        }
         sha_256_write(&state, buf, (size_t)n);
-        count += (uint64_t)n;
+        length -= (uint64_t)n;
     }
     free(buf);
-    if (n != 0 || count != (uint64_t)expected)
-        return false;
     sha_256_close(&state);
     hex(raw, 32, hash);
-    if (size)
-        *size = count;
     return true;
 }
 
