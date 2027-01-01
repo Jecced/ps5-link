@@ -1,0 +1,1091 @@
+#include "pslink.h"
+#define ROOT STATE "/files"
+#define CHUNK 262144u
+#define MAX_FILE (256ULL * 1024 * 1024 * 1024)
+
+typedef struct {
+    char token[33], expected[65], previous[65], name[512], stage[512];
+    uint32_t peer;
+    uint64_t size, offset;
+    mode_t mode, previous_mode;
+    time_t updated;
+} Upload;
+static Upload transfer;
+
+static bool amount(J *body, const char *key, uint64_t *value) {
+    J *v = ITEM(body, key);
+    if (!cJSON_IsNumber(v) || !(v->valuedouble >= 0 && v->valuedouble <= (double)MAX_FILE) ||
+        (double)(uint64_t)v->valuedouble != v->valuedouble)
+        return false;
+    *value = (uint64_t)v->valuedouble;
+    return true;
+}
+
+/* 绝对路径只描述按标题分隔的普通游戏数据。逐层检查，禁止链接和路径归一化。 */
+static bool path_part(const char *s) {
+    if (!*s || IS(s, ".") || IS(s, "..") || strlen(s) > 255 || strpbrk(s, "/\\"))
+        return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (*p < 32 || *p == 127)
+            return false;
+    return true;
+}
+static bool game_program(const char *name) {
+    return *name == '/' && !strcasecmp(strrchr(name, '/') + 1, "eboot.bin");
+}
+bool game_path(char out[512], const char *name, bool directory) {
+    if (strncmp(name, "/data/", 6) || strlen(name) >= 510 || !safe_dir(DATA))
+        return false;
+    char parts[512];
+    strcpy(parts, name + 6);
+    char *rest = parts, *id = strsep(&rest, "/");
+    strcpy(out, DATA);
+    if (IS(id, "homebrew") || IS(id, "games")) {
+        strcat(out, "/");
+        strcat(out, id);
+        if (!safe_dir(out) || !rest)
+            return false;
+        id = strsep(&rest, "/");
+    }
+    if (!is_title(id))
+        return false;
+    strcat(out, "/");
+    strcat(out, id);
+    if (!safe_dir(out))
+        return false;
+    while (rest) {
+        const char *part = strsep(&rest, "/");
+        if (!path_part(part))
+            return false;
+        strcat(out, "/");
+        strcat(out, part);
+        if (!rest && !directory) {
+            struct stat st;
+            if (lstat(out, &st))
+                return errno == ENOENT;
+            return S_ISREG(st.st_mode) && st.st_nlink == 1;
+        }
+        if (!safe_dir(out))
+            return false;
+    }
+    return directory;
+}
+static bool path_for(char out[512], const char *name) {
+    if (*name == '/')
+        return game_path(out, name, false);
+    return safe_component(name) && path_format(out, 512, ROOT "/%s", name);
+}
+/* 目录本身能 lstat 即可查看权限，无需先列目录。 */
+static void mode_string(J *out, const char *key, mode_t mode) {
+    char buf[6];
+    snprintf(buf, sizeof(buf), "%04o", (unsigned)(mode & 07777));
+    STR(out, key, buf);
+}
+
+static bool same_object(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+           (a->st_mode & S_IFMT) == (b->st_mode & S_IFMT) && (S_ISDIR(b->st_mode) || b->st_nlink == 1);
+}
+
+static void perm_fields(J *out, const char *name, const struct stat *st) {
+    STR(out, "name", name);
+    STR(out, "kind", S_ISDIR(st->st_mode) ? "dir" : "file");
+    mode_string(out, "mode", st->st_mode);
+    if (S_ISREG(st->st_mode))
+        NUM(out, "bytes", (double)st->st_size);
+}
+
+void object_tag(const struct stat *st, char tag[65]) {
+    char raw[256];
+    snprintf(raw, sizeof(raw), "%ju:%ju:%ju:%ju:%jd:%jd:%jd:%jd:%jd", (uintmax_t)st->st_dev,
+             (uintmax_t)st->st_ino, (uintmax_t)st->st_mode, (uintmax_t)st->st_uid,
+             (intmax_t)st->st_ctim.tv_sec, (intmax_t)st->st_ctim.tv_nsec, (intmax_t)st->st_mtim.tv_sec,
+             (intmax_t)st->st_mtim.tv_nsec, (intmax_t)st->st_size);
+    digest(raw, strlen(raw), tag);
+}
+
+/* 先完整枚举、排序并绑定对象清单。只持有一个目录句柄，避免深目录耗尽栈或描述符。 */
+#define MAX_TREE_ITEMS 2048
+typedef struct {
+    char name[512], tag[65];
+    struct stat st;
+    mode_t wanted;
+    bool changed;
+} TreeItem;
+
+static int tree_order(const void *a, const void *b) {
+    return strcmp(((const TreeItem *)a)->name, ((const TreeItem *)b)->name);
+}
+static bool valid_mode(const char *s) {
+    return strlen(s) == 4 && s[0] == '0' && strspn(s, "01234567") == 4;
+}
+static bool resolve_item(const char *name, char path[512], struct stat *st) {
+    bool dir = *name == '/' && game_path(path, name, true);
+    return (dir || path_for(path, name)) && !lstat(path, st) &&
+           (dir ? S_ISDIR(st->st_mode) : S_ISREG(st->st_mode) && st->st_nlink == 1);
+}
+static J *collect_tree(TreeItem *items, int *count, int capacity) {
+    for (int i = 0; i < *count; i++) {
+        if (!S_ISDIR(items[i].st.st_mode))
+            continue;
+        char path[512];
+        if (!game_path(path, items[i].name, true))
+            return error_msg("input", "子目录路径无效，未执行");
+        DIR *d = opendir(path);
+        if (!d)
+            return error_msg("io", "无法完整列出目录，未执行。请先单独核对父目录权限");
+        for (;;) {
+            errno = 0;
+            struct dirent *entry = readdir(d);
+            if (!entry) {
+                int err = errno;
+                closedir(d);
+                if (err)
+                    return error_msg("io", "目录枚举中断，未执行");
+                break;
+            }
+            const char *leaf = entry->d_name;
+            if (IS(leaf, ".") || IS(leaf, ".."))
+                continue;
+            if (*count >= capacity) {
+                closedir(d);
+                if (capacity == 1)
+                    return error_msg("conflict", "目录非空，递归删除需明确指定 --recursive");
+                return error_msg("limit", "单次最多 2048 项，请选择更小的子目录");
+            }
+            TreeItem *next = items + *count;
+            if (!path_part(leaf) ||
+                !path_format(next->name, sizeof(next->name), "%s/%s", items[i].name, leaf) ||
+                !resolve_item(next->name, path, &next->st) || next->st.st_dev != items[0].st.st_dev) {
+                closedir(d);
+                return error_msg("input", "目录含链接、挂载点、非常规或不可访问的目标，未执行");
+            }
+            (*count)++;
+        }
+    }
+    qsort(items, *count, sizeof(*items), tree_order);
+    return NULL;
+}
+
+/* 删除和移动只接受具体对象，不能把标题根目录本身当成普通目录处理。 */
+static bool title_root(const char *name) {
+    if (strncmp(name, "/data/", 6))
+        return false;
+    const char *id = name + 6;
+    if (!strncmp(id, "homebrew/", 9))
+        id += 9;
+    else if (!strncmp(id, "games/", 6))
+        id += 6;
+    return is_title(id);
+}
+
+static bool missing(const char *path) {
+    struct stat st;
+    return lstat(path, &st) != 0 && errno == ENOENT;
+}
+
+static bool parent_stat(const char *path, struct stat *st) {
+    char dir[512];
+    strcpy(dir, path);
+    char *leaf = strrchr(dir, '/');
+    if (!leaf)
+        return false;
+    *leaf = 0;
+    return !lstat(dir, st) && S_ISDIR(st->st_mode);
+}
+
+static bool matches_entry(const TreeItem *item, const struct stat *now, bool children_removed) {
+    if (!same_object(&item->st, now) || item->st.st_mode != now->st_mode)
+        return false;
+    /* 删除子项会改变目录时间，目录自身仍须为同一对象且只能由 rmdir 删除。 */
+    if (children_removed && S_ISDIR(now->st_mode))
+        return true;
+    char tag[65];
+    object_tag(now, tag);
+    return IS(item->tag, tag);
+}
+
+static J *delete_items(TreeItem *items, int count, int dirs, double bytes, bool tree) {
+    char path[512];
+    struct stat now;
+    int removed = 0;
+    for (int i = count - 1; i >= 0; --i) {
+        TreeItem *it = items + i;
+        bool dir = S_ISDIR(it->st.st_mode);
+        if (!resolve_item(it->name, path, &now) || !matches_entry(it, &now, removed > 0) ||
+            (game_program(it->name) && !game_idle()) || (dir ? rmdir(path) : unlink(path))) {
+            J *e = removed ? unconfirmed("删除中途停止，部分项目已删除，请重新列出目录")
+                           : error_msg("conflict", "目标变化、目录非空或主机不允许删除，未删除");
+            NUM(e, "removed", removed);
+            return e;
+        }
+        removed++;
+        if (!missing(path)) {
+            J *e = unconfirmed("无法核实删除后的路径状态，请先回查");
+            NUM(e, "removed", removed);
+            return e;
+        }
+    }
+    J *out = success("file/delete");
+    STR(out, "name", items->name);
+    BOOL(out, "recursive", tree);
+    BOOL(out, "permanent", true);
+    NUM(out, "removed", removed);
+    NUM(out, "files", count - dirs);
+    NUM(out, "directories", dirs);
+    NUM(out, "bytes", bytes);
+    BOOL(out, "verified", true);
+    return out;
+}
+
+/* 先独占保留目标名，避免在检查后覆盖已经出现的同名项。仅清理自己创建的空占位。 */
+static J *move_item(TreeItem *item, const char *to, const struct stat *parent, int count) {
+    char src[512], dst[512];
+    struct stat now, dir, slot, found;
+    bool folder = S_ISDIR(item->st.st_mode);
+    if (!resolve_item(item->name, src, &now) || !matches_entry(item, &now, false) || !path_for(dst, to) ||
+        !parent_stat(dst, &dir) || !same_object(parent, &dir) || !missing(dst))
+        return error_msg("stale", "源对象或目标位置已改变，未移动");
+    if (folder) {
+        if (mkdir(dst, 0700))
+            return error_msg("conflict", "目标已存在或无法创建目录，未移动");
+        if (lstat(dst, &slot) || !S_ISDIR(slot.st_mode))
+            return unconfirmed("无法核对目标占位目录");
+    } else {
+        int fd = open(dst, O_WRONLY | O_NOFOLLOW | O_CREAT | O_EXCL, 0600);
+        if (fd < 0)
+            return error_msg("conflict", "目标已存在或无法创建文件，未移动");
+        bool ok = !fstat(fd, &slot);
+        close(fd);
+        if (!ok)
+            return unconfirmed("无法核对目标占位文件");
+    }
+    if (lstat(dst, &found) || !same_object(&slot, &found) || (!folder && found.st_size))
+        return unconfirmed("目标占位发生变化，请核对两端，未提交移动");
+    if (lstat(src, &now) || !matches_entry(item, &now, false) || rename(src, dst)) {
+        if (lstat(dst, &found) || !same_object(&slot, &found) || (!folder && found.st_size) ||
+            (folder ? rmdir(dst) : unlink(dst)))
+            return unconfirmed("移动失败，目标可能留有空占位，请先核对两端");
+        return error_msg("io", "移动未完成，目标占位已清理");
+    }
+    if (!missing(src) || !resolve_item(to, dst, &found) || !same_object(&item->st, &found) ||
+        found.st_mode != item->st.st_mode || (!folder && found.st_size != item->st.st_size))
+        return unconfirmed("移动后未能核实源路径和目标对象，请先回查两端");
+    J *out = success("file/move");
+    perm_fields(out, to, &found);
+    STR(out, "source", item->name);
+    STR(out, "destination", to);
+    NUM(out, "moved", count);
+    BOOL(out, "verified", true);
+    return out;
+}
+static J *path_change(Request *r, TreeItem *items, bool moving, bool tree) {
+    const char *name = items->name, *to = strval(r->body, "destination");
+    bool folder = S_ISDIR(items->st.st_mode);
+    int count = 1, dirs = 0;
+    struct stat parent;
+    char path[512], parent_tag[65];
+    if (moving) {
+        size_t len = strlen(name);
+        if (!*to || IS(name, to) || (folder && (*to != '/' || (!strncmp(name, to, len) && to[len] == '/'))) ||
+            !path_for(path, to) || !parent_stat(path, &parent))
+            return error_msg("input", "需要现有目录下的新目标路径，目录不能移入自身或工作区");
+        if (!missing(path))
+            return error_msg("conflict", "目标已存在或无法确认，不覆盖");
+        if (parent.st_dev != items->st.st_dev)
+            return error_msg("conflict", "不支持跨卷移动，源对象未改动");
+        object_tag(&parent, parent_tag);
+    }
+    if (folder) {
+        J *failure = collect_tree(items, &count, moving || tree ? MAX_TREE_ITEMS : 1);
+        if (failure)
+            return failure;
+    }
+    double bytes = 0;
+    bool idle = moving && game_program(to);
+    for (int i = 0; i < count; i++) {
+        TreeItem *it = items + i;
+        if (S_ISDIR(it->st.st_mode))
+            dirs++;
+        else
+            bytes += (double)it->st.st_size;
+        if (game_program(it->name))
+            idle = true;
+        object_tag(&it->st, it->tag);
+    }
+    if (idle && !game_idle())
+        return error_msg("busy", "游戏主程序相关变更需要先退出游戏");
+    /* 删除在本次请求内完成清单核对和逐项操作，不申请票据。 */
+    if (!moving)
+        return delete_items(items, count, dirs, bytes, tree);
+
+    struct Sha_256 sum;
+    uint8_t raw[32];
+    sha_256_init(&sum, raw);
+    J *entries = ARR();
+    for (int i = 0; i < count; i++) {
+        TreeItem *it = items + i;
+        sha_256_write(&sum, it->name, strlen(it->name) + 1);
+        sha_256_write(&sum, it->tag, 64);
+        if (i)
+            ADD(entries, cJSON_CreateString(it->name + strlen(name) + 1));
+    }
+    sha_256_close(&sum);
+    char tag[65];
+    digest(raw, sizeof(raw), tag);
+    J *plan = success("file/move"), *out = NULL;
+    STR(plan, "name", name);
+    STR(plan, "kind", folder ? "dir" : "file");
+    STR(plan, "object", tag);
+    NUM(plan, "files", count - dirs);
+    NUM(plan, "directories", dirs);
+    NUM(plan, "bytes", bytes);
+    BOOL(plan, "requires_idle", idle);
+    PUT(plan, "entries", entries);
+    STR(plan, "destination", to);
+    STR(plan, "parent", parent_tag);
+    BOOL(plan, "overwrite", false);
+    if (!authorized(r, plan, &out))
+        return out;
+    if (idle && !game_idle())
+        return error_msg("busy", "游戏运行状态已变化，未执行");
+    return move_item(items, to, &parent, count);
+}
+
+static J *change_path(Request *r) {
+    bool moving = IS(r->path, API "file/move");
+    /* 旧版用 name 请求删除预览。拒绝旧报文，避免误把预览解释成删除。 */
+    if (!moving) {
+        J *field;
+        EACH (field, r->body) {
+            if (!IS(field->string, "path") && !IS(field->string, "recursive"))
+                return error_msg("input", "删除仅接受 path 和可选的 recursive，旧版预览请求不会执行");
+        }
+    }
+    const char *name = strval(r->body, moving ? "name" : "path");
+    J *flag = ITEM(r->body, "recursive");
+    char path[512];
+    struct stat st;
+    if (title_root(name) || !resolve_item(name, path, &st) || (flag && (moving || !cJSON_IsBool(flag))) ||
+        (TRUEVAL(flag) && !S_ISDIR(st.st_mode)))
+        return error_msg("input", "需要可访问的工作区文件或游戏目录内的具体项目，不能操作整个标题根目录");
+    int capacity = S_ISDIR(st.st_mode) && (moving || TRUEVAL(flag)) ? MAX_TREE_ITEMS : 1;
+    TreeItem *items = calloc(capacity, sizeof(TreeItem));
+    if (!items)
+        return error_msg("memory", "操作清单分配失败");
+    strcpy(items->name, name);
+    items->st = st;
+    J *out = path_change(r, items, moving, TRUEVAL(flag));
+    free(items);
+    return out;
+}
+
+/* 每次变更前检查当前路径和文件身份。失败时只恢复本次实际改过的同一对象。 */
+static bool set_one(TreeItem *it, bool undo) {
+    char path[512], tag[65];
+    struct stat now;
+    mode_t wanted = undo ? it->st.st_mode & 0777 : it->wanted;
+    if (!resolve_item(it->name, path, &now) || !same_object(&it->st, &now))
+        return false;
+    int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | (S_ISDIR(now.st_mode) ? O_DIRECTORY : 0);
+    int fd = open(path, flags);
+    if (fd < 0 && errno != EACCES && errno != EPERM)
+        return false;
+    if ((fd >= 0 ? fstat(fd, &now) : lstat(path, &now)) || !same_object(&it->st, &now)) {
+        if (fd >= 0)
+            close(fd);
+        return false;
+    }
+    object_tag(&now, tag);
+    if ((undo ? (now.st_mode & 07777) != it->wanted : !IS(tag, it->tag)) ||
+        (game_program(it->name) && !game_idle())) {
+        if (fd >= 0)
+            close(fd);
+        return false;
+    }
+    int rc = fd >= 0 ? fchmod(fd, wanted) : fchmodat(AT_FDCWD, path, wanted, AT_SYMLINK_NOFOLLOW);
+    if (fd >= 0)
+        close(fd);
+    if (rc)
+        return false;
+    it->changed = !undo;
+    return !lstat(path, &now) && same_object(&it->st, &now) && (now.st_mode & 07777) == wanted;
+}
+
+static J *mode_batch(Request *r, TreeItem *items, bool tree, mode_t mode, mode_t files) {
+    int count = 1, dirs = 0, changes = 0, new_exec = 0, public_write = 0;
+    if (tree) {
+        J *failure = collect_tree(items, &count, MAX_TREE_ITEMS);
+        if (failure)
+            return failure;
+    }
+    struct Sha_256 sum;
+    uint8_t bytes[32];
+    sha_256_init(&sum, bytes);
+    for (int i = 0; i < count; i++) {
+        TreeItem *entry = items + i;
+        mode_t old = entry->st.st_mode;
+        bool dir = S_ISDIR(old);
+        if (old & 07000)
+            return error_msg("input", "目录内含特殊权限，未执行");
+        if (dir)
+            dirs++;
+        entry->wanted = dir ? mode : files;
+        object_tag(&entry->st, entry->tag);
+        sha_256_write(&sum, entry->name, strlen(entry->name) + 1);
+        sha_256_write(&sum, entry->tag, 64);
+        if ((old & 0777) == entry->wanted)
+            continue;
+        if (game_program(entry->name) && !game_idle())
+            return error_msg("busy", "主程序权限变更需要先退出游戏");
+        changes++;
+        if (!dir && (entry->wanted & ~old & 0111))
+            new_exec++;
+        if (entry->wanted & ~old & 0002)
+            public_write++;
+    }
+    sha_256_close(&sum);
+    char tag[65];
+    digest(bytes, sizeof(bytes), tag);
+    J *plan = success(changes ? "file/chmod" : "unchanged"), *out = NULL;
+    perm_fields(plan, items->name, &items->st);
+    STR(plan, "object", tag);
+    mode_string(plan, "before", items->st.st_mode);
+    mode_string(plan, "after", mode);
+    if (tree)
+        mode_string(plan, "file_mode", files);
+    BOOL(plan, "recursive", tree);
+    NUM(plan, "directories", dirs);
+    NUM(plan, "files", count - dirs);
+    NUM(plan, "changes", changes);
+    NUM(plan, "adds_file_execute", new_exec);
+    NUM(plan, "adds_other_write", public_write);
+    if (!changes)
+        return plan;
+    if (!authorized(r, plan, &out))
+        return out;
+    /* 子项先改。若后续失败，按父目录优先的顺序恢复。 */
+    for (int i = count - 1; i >= 0; i--) {
+        TreeItem *it = items + i;
+        if ((it->st.st_mode & 0777) == it->wanted)
+            continue;
+        if (!set_one(it, false)) {
+            int undone = 0, unverified = 0;
+            for (int k = i; k < count; k++)
+                if (items[k].changed) {
+                    if (set_one(items + k, true))
+                        undone++;
+                    else
+                        unverified++;
+                }
+            out = unverified ? unconfirmed("部分权限未能确认恢复，请逐项核对")
+                             : error_msg("io", "对象变化或主机拒绝变更，本次已改项均已恢复");
+            NUM(out, "restored", undone);
+            NUM(out, "unverified", unverified);
+            return out;
+        }
+    }
+    out = success("file/chmod");
+    STR(out, "name", items->name);
+    STR(out, "kind", S_ISDIR(items->st.st_mode) ? "dir" : "file");
+    mode_string(out, "before", items->st.st_mode);
+    mode_string(out, "mode", mode);
+    if (tree)
+        mode_string(out, "file_mode", files);
+    BOOL(out, "verified", true);
+    BOOL(out, "recursive", tree);
+    NUM(out, "directories", dirs);
+    NUM(out, "files", count - dirs);
+    NUM(out, "changes", changes);
+    return out;
+}
+static J *permissions(Request *r) {
+    const char *name = strval(r->body, "name");
+    char path[512];
+    struct stat st;
+    if (!resolve_item(name, path, &st))
+        return error_msg("input", "目标不存在、无法访问或不在游戏目录范围");
+    if (IS(r->path, API "file/stat")) {
+        J *info = success("file/stat");
+        perm_fields(info, name, &st);
+        return info;
+    }
+    const char *raw = strval(r->body, "mode"), *file_mode = strval(r->body, "file_mode");
+    J *flag = ITEM(r->body, "recursive");
+    bool tree = TRUEVAL(flag);
+    if (!valid_mode(raw) || (flag && !cJSON_IsBool(flag)) || (tree && !S_ISDIR(st.st_mode)) ||
+        (ITEM(r->body, "file_mode") && (!tree || !valid_mode(file_mode))))
+        return error_msg("input", "需要 0000 至 0777 的八进制权限，只有目录支持递归");
+    TreeItem *items = calloc(tree ? MAX_TREE_ITEMS : 1, sizeof(TreeItem));
+    if (!items)
+        return error_msg("memory", "权限清单分配失败");
+    strcpy(items->name, name);
+    items->st = st;
+    mode_t mode = (mode_t)strtoul(raw, NULL, 8);
+    J *out = mode_batch(r, items, tree, mode, *file_mode ? (mode_t)strtoul(file_mode, NULL, 8) : mode);
+    free(items);
+    return out;
+}
+
+/* 导出不沿用普通浏览的跳过策略。任一条目无法读取就中止，避免产生缺件备份。 */
+static J *export_roots(Request *r) {
+    const char *title = strval(r->body, "title"), *wanted = strval(r->body, "root");
+    if (!is_title(title) || !safe_dir(DATA))
+        return error_msg("input", "需要有效的标题编号");
+    const char *roots[] = {"homebrew", "games", "data"};
+    J *out = success("file/export-roots"), *list = ARR();
+    PUT(out, "roots", list);
+    for (size_t i = 0; i < COUNT(roots); i++) {
+        const char *root = roots[i];
+        if (!IS(wanted, "all") && !IS(wanted, root))
+            continue;
+        char base[512], dir[512];
+        if (!path_format(base, sizeof(base), DATA "%s%s", i == 2 ? "" : "/", i == 2 ? "" : root) ||
+            !path_format(dir, sizeof(dir), "%s/%s", base, title)) {
+            DROP(out);
+            return error_msg("input", "路径过长");
+        }
+        int state = directory_state(base);
+        if (state == 1)
+            state = directory_state(dir);
+        if (state < 0) {
+            DROP(out);
+            return error_msg("io", "标题目录不可读或不是普通目录");
+        }
+        if (state)
+            ADD(list, cJSON_CreateString(root));
+    }
+    if (!cJSON_GetArraySize(list)) {
+        DROP(out);
+        return error_msg("missing", "未找到所选标题的可导出目录");
+    }
+    return out;
+}
+static J *export_list(Request *r) {
+    const char *folder = strval(r->body, "path");
+    char path[512], tag[65], end[65];
+    uint64_t offset;
+    struct stat top;
+    if (!amount(r->body, "offset", &offset) || !game_path(path, folder, true) || lstat(path, &top) ||
+        !S_ISDIR(top.st_mode))
+        return error_msg("input", "无效的导出目录或位置");
+    object_tag(&top, tag);
+    if (offset && !IS(strval(r->body, "tag"), tag))
+        return error_msg("stale", "导出目录已变化");
+    DIR *dir = opendir(path);
+    if (!dir)
+        return error_msg("io", "导出目录不可读");
+    J *out = success("file/export-list"), *items = ARR();
+    PUT(out, "entries", items);
+    STR(out, "tag", tag);
+    mode_string(out, "mode", top.st_mode);
+    uint64_t seen = 0;
+    bool ok = true, more = false;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            ok = !errno && seen >= offset;
+            break;
+        }
+        const char *leaf = entry->d_name;
+        if (IS(leaf, ".") || IS(leaf, ".."))
+            continue;
+        if (seen++ < offset)
+            continue;
+        if (seen - offset > 1024) {
+            more = true;
+            break;
+        }
+        char child[512], full[512], stamp[65];
+        struct stat st;
+        if (!path_part(leaf) || !path_format(full, sizeof(full), "%s/%s", folder, leaf) ||
+            strlen(full) >= 510 || !path_format(child, sizeof(child), "%s/%s", path, leaf) ||
+            lstat(child, &st) ||
+            (!S_ISDIR(st.st_mode) && (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size < 0 ||
+                                      (uint64_t)st.st_size > MAX_FILE))) {
+            ok = false;
+            break;
+        }
+        J *row = OBJ();
+        perm_fields(row, leaf, &st);
+        object_tag(&st, stamp);
+        STR(row, "tag", stamp);
+        ADD(items, row);
+    }
+    closedir(dir);
+    if (!ok || lstat(path, &top)) {
+        DROP(out);
+        return error_msg("io", "存在无法导出的条目或目录读取失败，未跳过");
+    }
+    object_tag(&top, end);
+    if (!IS(tag, end)) {
+        DROP(out);
+        return error_msg("stale", "导出目录已变化");
+    }
+    BOOL(out, "more", more);
+    return out;
+}
+
+static J *list_dir(const char *name) {
+    char root[512] = ROOT;
+    bool external = *name != 0;
+    if (external && !game_path(root, name, true))
+        return error_msg("input", "目录不存在、含链接或不在游戏普通数据范围");
+    DIR *dir = opendir(root);
+    if (!dir)
+        return error_msg("io",
+                         errno == EACCES || errno == EPERM ? "主机拒绝列出目录，请核对权限" : "目录不可读");
+    J *out = success("file/list"), *items = ARR(), *dirs = ARR(), *modes = OBJ();
+    struct dirent *entry;
+    size_t count = 0;
+    while ((entry = readdir(dir))) {
+        char path[512], full[512];
+        const char *leaf = entry->d_name;
+        off_t n = 0;
+        if (!(external ? path_part(leaf) : safe_component(leaf)) ||
+            (external && !path_format(full, sizeof(full), "%s/%s", name, leaf)))
+            continue;
+        bool sub = external && game_path(path, full, true);
+        if (!sub && (!path_for(path, external ? full : leaf) || !regular_file(path, &n)))
+            continue;
+        if (++count > 1024) {
+            closedir(dir);
+            DROP(items);
+            DROP(dirs);
+            DROP(modes);
+            DROP(out);
+            return error_msg("limit", "目录条目过多");
+        }
+        if (sub) {
+            struct stat st;
+            if (!lstat(path, &st) && S_ISDIR(st.st_mode))
+                mode_string(modes, leaf, st.st_mode);
+            ADD(dirs, cJSON_CreateString(leaf));
+            continue;
+        }
+        J *file = OBJ();
+        STR(file, "name", leaf);
+        NUM(file, "bytes", (double)n);
+        ADD(items, file);
+    }
+    closedir(dir);
+    PUT(out, "files", items);
+    if (external) {
+        STR(out, "path", name);
+        PUT(out, "directories", dirs);
+        PUT(out, "directory_modes", modes);
+    } else {
+        DROP(dirs);
+        DROP(modes);
+    }
+    return out;
+}
+static J *metadata(const char *path, const char *name) {
+    char hash[65];
+    uint64_t size;
+    if (!file_digest(path, hash, &size))
+        return error_msg("io", "远程文件不存在或无法校验");
+    J *out = success("file/info");
+    STR(out, "name", name);
+    STR(out, "sha256", hash);
+    NUM(out, "bytes", (double)size);
+    return out;
+}
+J *get_chunk(Request *r, const char *path, bool tail, const char *expected_tag) {
+    off_t size;
+    uint64_t offset;
+    if (!regular_file(path, &size))
+        return error_msg("input", "需要普通文件");
+    if (tail)
+        offset = (uint64_t)size > CHUNK ? (uint64_t)size - CHUNK : 0;
+    else if (!amount(r->body, "offset", &offset) || offset > (uint64_t)size)
+        return error_msg("input", "无效文件或下载位置");
+    int fd = open(path, O_NOFOLLOW | O_RDONLY | O_NONBLOCK);
+    if (fd < 0)
+        return error_msg("io", "无法读取文件");
+    struct stat opened;
+    char tag[65];
+    if (fstat(fd, &opened) || !S_ISREG(opened.st_mode) || opened.st_nlink != 1) {
+        close(fd);
+        return error_msg("io", "无法核对下载文件");
+    }
+    object_tag(&opened, tag);
+    if (expected_tag && !IS(tag, expected_tag)) {
+        close(fd);
+        return error_msg("stale", "下载前文件已变化");
+    }
+    unsigned char *buf = malloc(CHUNK);
+    char *text = malloc(CHUNK * 2 + 1);
+    ssize_t n = buf && text ? pread(fd, buf, tail ? (size_t)(size - offset) : CHUNK, (off_t)offset) : -1;
+    if (expected_tag) {
+        if (fstat(fd, &opened))
+            n = -1;
+        else {
+            object_tag(&opened, tag);
+            if (!IS(tag, expected_tag))
+                n = -1;
+        }
+    }
+    close(fd);
+    if (n < 0 || (tail && (uint64_t)n != (uint64_t)size - offset)) {
+        free(buf);
+        free(text);
+        return error_msg("io", "下载分段读取失败");
+    }
+    static const char digits[] = "0123456789abcdef";
+    for (ssize_t i = 0; i < n; ++i) {
+        text[2 * i] = digits[buf[i] >> 4];
+        text[2 * i + 1] = digits[buf[i] & 15];
+    }
+    text[n * 2] = 0;
+    J *out = success(tail ? "file/tail" : IS(r->path, API "save/get") ? "save/get" : "file/get");
+    if (tail)
+        NUM(out, "bytes", (double)size);
+    NUM(out, "offset", (double)offset);
+    STR(out, "data", text);
+    free(buf);
+    free(text);
+    return out;
+}
+/* 每次读取固定一个文件长度。位置锚点用来识别同名文件被截断、重写或替换。 */
+static bool log_anchor(int fd, off_t end, char out[65]) {
+    uint8_t b[128];
+    size_t n = end > 128 ? 128 : (size_t)end;
+    if (n && pread(fd, b, n, end - n) != (ssize_t)n)
+        return false;
+    digest(b, n, out);
+    return true;
+}
+
+static J *log_chunk(Request *r, const char *path) {
+    uint64_t off, limit;
+    if (!amount(r->body, "offset", &off) || !amount(r->body, "limit", &limit) || limit > CHUNK)
+        return error_msg("input", "无效的日志偏移或窗口");
+    struct stat st, now;
+    if (lstat(path, &st)) {
+        if (errno == ENOENT)
+            return error_msg("missing", "日志暂时不存在");
+        return error_msg("io", "无法读取日志属性");
+    }
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1)
+        return error_msg("input", "需要普通日志文件");
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0 || fstat(fd, &now) || !same_object(&st, &now) || now.st_size < 0) {
+        if (fd >= 0)
+            close(fd);
+        return error_msg("stale", "日志已变化，请使用原游标重试");
+    }
+    const char *anchor = strval(r->body, "anchor");
+    char before[65], after[65], id[65], info[96];
+    snprintf(info, sizeof(info), "%ju:%ju", (uintmax_t)now.st_dev, (uintmax_t)now.st_ino);
+    digest(info, strlen(info), id);
+    const char *expected = strval(r->body, "id");
+    if (off > (uint64_t)now.st_size || (*expected && !IS(id, expected)) ||
+        !log_anchor(fd, (off_t)off, before) || (*anchor && !IS(anchor, before))) {
+        close(fd);
+        return error_msg("stale", "该日志已轮转或原位置不再匹配");
+    }
+    uint64_t avail = (uint64_t)now.st_size - off;
+    size_t n = avail < limit ? (size_t)avail : (size_t)limit;
+    uint8_t *buf = malloc(n + 1);
+    char *hex = malloc(n * 2 + 1);
+    char check[65];
+    bool ok = buf && hex && (!n || pread(fd, buf, n, off) == (ssize_t)n) && log_anchor(fd, off + n, after) &&
+              log_anchor(fd, off, check) && IS(before, check);
+    close(fd);
+    if (!ok) {
+        free(buf);
+        free(hex);
+        return error_msg("stale", "读取窗口已变化，请使用原游标重试");
+    }
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        hex[i * 2] = digits[buf[i] >> 4];
+        hex[i * 2 + 1] = digits[buf[i] & 15];
+    }
+    hex[2 * n] = 0;
+    J *out = success("file/read-log");
+    STR(out, "id", id);
+    STR(out, "anchor", after);
+    STR(out, "data", hex);
+    NUM(out, "bytes", (double)now.st_size);
+    NUM(out, "offset", (double)off);
+    free(buf);
+    free(hex);
+    return out;
+}
+
+void close_upload(void) {
+    if (*transfer.token && safe_dir(ROOT) && regular_file(transfer.stage, NULL))
+        unlink(transfer.stage);
+    memset(&transfer, 0, sizeof(transfer));
+}
+static bool expired(void) {
+    time_t now = time(NULL);
+    return now < transfer.updated || now - transfer.updated > 300;
+}
+
+static J *begin(Request *r, const char *name, const char *path, bool ready) {
+    const char *hash = strval(r->body, "sha256");
+    uint64_t size;
+    struct stat st;
+    if (!is_hash(hash) || !amount(r->body, "bytes", &size))
+        return error_msg("input", "文件长度或哈希无效");
+    if (game_program(name)) {
+        if (!size)
+            return error_msg("input", "主程序不能为空");
+        if (!game_idle())
+            return error_msg("busy", "请先退出运行中的游戏，再更新主程序");
+    }
+    if (*transfer.token && !expired())
+        return error_msg("busy", "已有文件正在上传");
+    const char *raw_mode = strval(r->body, "mode");
+    if (ITEM(r->body, "mode") && !valid_mode(raw_mode))
+        return error_msg("input", "上传权限需要 0000 至 0777 的八进制字符串");
+    mode_t previous_mode = 0;
+    const char *previous = strval(r->body, "previous");
+    if (ITEM(r->body, "previous")) {
+        char actual[65];
+        if (*name != '/' || !is_hash(previous))
+            return error_msg("input", "仅游戏数据可指定旧文件摘要");
+        if (!file_digest(path, actual, NULL) || !IS(actual, previous) || lstat(path, &st) ||
+            !S_ISREG(st.st_mode) || st.st_nlink != 1 || (st.st_mode & 07000))
+            return error_msg("conflict", "旧文件缺失、摘要不匹配或有特殊权限，未替换");
+        previous_mode = st.st_mode & 0777;
+    } else if (!lstat(path, &st) || errno != ENOENT)
+        return error_msg("conflict", "同名文件已经存在，未覆盖");
+    if (!space_for(ready ? ROOT : STATE, size))
+        return error_msg("space", "工作区空间不足或无法核对剩余空间");
+    J *plan = success("file/begin"), *out = NULL;
+    STR(plan, "name", name);
+    mode_t mode = *raw_mode ? (mode_t)strtoul(raw_mode, NULL, 8) : (*previous ? previous_mode : 0600);
+    mode_string(plan, "mode", mode);
+    if (*previous) {
+        STR(plan, "previous", previous);
+        mode_string(plan, "previous_mode", previous_mode);
+    }
+    if (game_program(name))
+        BOOL(plan, "requires_idle", true);
+    STR(plan, "sha256", hash);
+    NUM(plan, "bytes", (double)size);
+    if (!authorized(r, plan, &out))
+        return out;
+    if (!make_directory(ROOT))
+        return error_msg("io", "无法建立文件工作区");
+    if (*transfer.token)
+        close_upload();
+    Upload next = {
+        .peer = r->peer, .size = size, .updated = time(NULL), .mode = mode, .previous_mode = previous_mode};
+    if (!random_hex(next.token) ||
+        !path_format(next.stage, sizeof(next.stage), ROOT "/.part-%s", next.token) ||
+        !store_new(next.stage, "", 0))
+        return error_msg("io", "无法建立暂存文件");
+    memcpy(next.expected, hash, 65);
+    if (*previous)
+        memcpy(next.previous, previous, 65);
+    memcpy(next.name, name, strlen(name) + 1);
+    transfer = next;
+    out = success("file/begin");
+    STR(out, "upload", next.token);
+    NUM(out, "chunk", CHUNK);
+    return out;
+}
+static J *put_chunk(Request *r) {
+    uint64_t pos;
+    off_t size;
+    const char *text = strval(r->body, "data");
+    size_t chars = strlen(text);
+    if (!amount(r->body, "offset", &pos) || pos != transfer.offset || !chars || chars > 2 * CHUNK ||
+        chars % 2 || (uint64_t)(chars / 2) > transfer.size - pos || !regular_file(transfer.stage, &size) ||
+        (uint64_t)size != pos)
+        return error_msg("conflict", "上传位置不匹配，未写入");
+    size_t n = chars / 2;
+    unsigned char *buf = malloc(n);
+    if (!buf)
+        return error_msg("memory", "分段缓冲区分配失败");
+    const char *digits = "0123456789abcdef";
+    for (size_t i = 0; i < n; ++i) {
+        const char *a = strchr(digits, text[i * 2]), *b = strchr(digits, text[i * 2 + 1]);
+        if (!a || !b) {
+            free(buf);
+            return error_msg("input", "无效的分段数据");
+        }
+        buf[i] = (unsigned char)((a - digits) * 16 + (b - digits));
+    }
+    int fd = open(transfer.stage, O_WRONLY | O_APPEND | O_NOFOLLOW);
+    bool ok = fd >= 0 && write(fd, buf, n) == (ssize_t)n;
+    if (fd >= 0 && close(fd))
+        ok = false;
+    free(buf);
+    if (!ok) {
+        close_upload();
+        return error_msg("io", "分段写入异常，未发布文件");
+    }
+    transfer.offset += n;
+    transfer.updated = time(NULL);
+    J *out = success("file/part");
+    NUM(out, "offset", (double)transfer.offset);
+    return out;
+}
+/* 先打开已核验的副本，再设置最终权限。即使设为 0000，仍能通过原描述符回读。 */
+static J *publish_upload(const char *path, bool replace) {
+    const char *candidate = replace ? transfer.stage : path;
+    struct stat before, opened, now;
+    if (!regular_file(candidate, NULL) || lstat(candidate, &before))
+        return unconfirmed("无法确认上传副本，请回查路径");
+    int fd = open(candidate, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+    bool ready = fd >= 0 && !fstat(fd, &opened) && same_object(&before, &opened) &&
+                 (uint64_t)opened.st_size == transfer.size &&
+                 ((opened.st_mode & 07777) == transfer.mode || !fchmod(fd, transfer.mode)) && !fsync(fd) &&
+                 !fstat(fd, &opened) && (opened.st_mode & 07777) == transfer.mode &&
+                 !lstat(candidate, &now) && same_object(&opened, &now);
+    if (!ready) {
+        if (fd >= 0)
+            close(fd);
+        if (replace)
+            return error_msg("io", "无法设置暂存文件权限，原件未替换");
+        return unconfirmed("新文件已复制，权限未核实，请用 file stat 回查");
+    }
+    if (replace && rename(candidate, path)) {
+        close(fd);
+        return error_msg("io", "无法原子替换，已保留备份");
+    }
+    char hash[65];
+    uint64_t size;
+    bool ok = fd_digest(fd, hash, &size) && size == transfer.size && IS(hash, transfer.expected) &&
+              !lstat(path, &now) && same_object(&opened, &now) && (now.st_mode & 07777) == transfer.mode &&
+              (uint64_t)now.st_size == size;
+    if (close(fd) || !ok)
+        return unconfirmed("发布后内容或权限未核实，请先回查目标");
+    J *out = success("file/info");
+    STR(out, "name", transfer.name);
+    STR(out, "sha256", hash);
+    NUM(out, "bytes", (double)size);
+    mode_string(out, "mode", now.st_mode);
+    STR(out, "publish", replace ? "replace" : "exclusive_copy");
+    return out;
+}
+static J *replace_verified(const char *path) {
+    char backup[512], leaf[64], nonce[33], hash[65], checked[512];
+    uint64_t size;
+    struct stat st;
+    J *out;
+    if (!regular_file(path, NULL) || lstat(path, &st) || (st.st_mode & 07777) != transfer.previous_mode ||
+        !file_digest(path, hash, &size) || !IS(hash, transfer.previous)) {
+        close_upload();
+        return error_msg("conflict", "原文件已变化，未替换");
+    }
+    if (!random_hex(nonce) || !path_format(leaf, sizeof(leaf), "previous-%s.bak", nonce) ||
+        !path_for(backup, leaf) || !space_for(ROOT, size) || !copy_verify(path, backup, transfer.previous)) {
+        close_upload();
+        return error_msg("io", "备份或备份回读失败，未替换");
+    }
+    if (!path_for(checked, transfer.name) || !IS(checked, path) || !file_digest(path, hash, NULL) ||
+        lstat(path, &st) || (st.st_mode & 07777) != transfer.previous_mode || !IS(hash, transfer.previous)) {
+        out = error_msg("conflict", "备份期间原文件发生变化，未替换");
+    } else if (game_program(transfer.name) && !game_idle()) {
+        out = error_msg("busy", "备份期间游戏已启动或状态未知，未替换");
+    } else {
+        out = publish_upload(path, true);
+    }
+    mode_string(out, "previous_mode", transfer.previous_mode);
+    STR(out, "backup", leaf);
+    STR(out, "previous", transfer.previous);
+    close_upload();
+    return out;
+}
+static J *commit(void) {
+    if (transfer.offset != transfer.size)
+        return error_msg("conflict", "尚未上传完整文件");
+    int fd = open(transfer.stage, O_WRONLY | O_NOFOLLOW);
+    bool synced = fd >= 0 && fsync(fd) == 0;
+    if (fd >= 0)
+        close(fd);
+    char hash[65], path[512];
+    uint64_t size;
+    if (!synced || !file_digest(transfer.stage, hash, &size) || size != transfer.size ||
+        !IS(hash, transfer.expected)) {
+        close_upload();
+        return error_msg("mismatch", "暂存文件校验失败，未发布");
+    }
+    if (!path_for(path, transfer.name)) {
+        close_upload();
+        return error_msg("input", "文件路径无效或已变化");
+    }
+    if (game_program(transfer.name) && !game_idle()) {
+        close_upload();
+        return error_msg("busy", "上传期间游戏已启动或状态未知，未发布");
+    }
+    if (*transfer.previous)
+        return replace_verified(path);
+    /* 主机卷不保证硬链接及其错误码。两端都用独占新建、同步和摘要回读。
+       copy_verify 使用 O_CREAT | O_EXCL，目标已有文件或链接时绝不覆盖。 */
+    if (!space_for(ROOT, transfer.size)) {
+        close_upload();
+        return error_msg("space", "工作区需要额外的复制空间");
+    }
+    if (!copy_verify(transfer.stage, path, transfer.expected)) {
+        close_upload();
+        return error_msg("io", "目标存在或独占复制回读失败，先核对目标文件");
+    }
+    J *out = publish_upload(path, false);
+    if (unlink(transfer.stage)) {
+        DROP(out);
+        out = unconfirmed("暂存文件仍在，请在主机上检查工作目录");
+    }
+    memset(&transfer, 0, sizeof(transfer));
+    return out;
+}
+J *file_api(Request *r) {
+    int state = directory_state(ROOT);
+    if (state < 0)
+        return error_msg("io", "无法打开文件工作区");
+    if (IS(r->path, API "file/delete") || IS(r->path, API "file/move"))
+        return change_path(r);
+    if (IS(r->path, API "file/stat") || IS(r->path, API "file/chmod"))
+        return permissions(r);
+    if (IS(r->path, API "file/export-roots"))
+        return export_roots(r);
+    if (IS(r->path, API "file/export-list"))
+        return export_list(r);
+    if (IS(r->path, API "file/list")) {
+        const char *dir = strval(r->body, "path");
+        if (ITEM(r->body, "path") && !*dir)
+            return error_msg("input", "目录参数无效");
+        if (state || *dir)
+            return list_dir(dir);
+        J *out = success("file/list");
+        PUT(out, "files", ARR());
+        return out;
+    }
+    if (IS(r->path, API "file/part") || IS(r->path, API "file/commit") || IS(r->path, API "file/cancel")) {
+        if (!*transfer.token || r->peer != transfer.peer || !IS(transfer.token, strval(r->body, "upload")))
+            return error_msg("conflict", "没有匹配的上传任务");
+        if (expired()) {
+            close_upload();
+            return error_msg("stale", "上传已过期，未发布文件");
+        }
+        if (IS(r->path, API "file/part"))
+            return put_chunk(r);
+        if (IS(r->path, API "file/commit"))
+            return commit();
+        close_upload();
+        return success("file/cancel");
+    }
+    char path[512];
+    const char *name = strval(r->body, "name");
+    if (!path_for(path, name))
+        return error_msg("input", "请提供工作区文件名或有效的普通游戏数据路径");
+    if (IS(r->path, API "file/read-log"))
+        return log_chunk(r, path);
+    if (IS(r->path, API "file/info"))
+        return metadata(path, name);
+    if (IS(r->path, API "file/get"))
+        return get_chunk(r, path, false, ITEM(r->body, "tag") ? strval(r->body, "tag") : NULL);
+    if (IS(r->path, API "file/tail"))
+        return get_chunk(r, path, true, NULL);
+    if (IS(r->path, API "file/begin"))
+        return begin(r, name, path, state == 1);
+    return error_msg("route", "未知文件操作");
+}

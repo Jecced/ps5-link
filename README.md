@@ -1,97 +1,107 @@
 # PS5 Link
 
-`pslink` 是一个在电脑上运行的局域网文件工具。v0.1.0 可以列目录、上传单个文件、备份、校验和还原文本配置。它直接连接 PS5 上已运行的 [Web File Manager v1.18](https://github.com/owendswang/ps5-web-file-manager/tree/v1.18)，无需启动 PS5Upload 桌面端、引擎或 Helper。
+PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.4.1 由 PS5 上的一个应用和一份跨平台 Skill 组成。Windows 和 P330 使用相同的三个文件，只需要给 AI 一个 `IP:端口`。不需要 PS5Upload、额外的桌面客户端、常驻代理或 MCP 服务。
 
-**已在 Windows x64 和 PS5 实机上验证。** 本版需要 Web File Manager。没有游戏启动、关闭、进程调试、存档挂载或整目录同步功能。
+> **v0.4.1 支持将普通游戏目录和存档快照分别导出为 ZIP。** 上传时仍可指定 `--mode`。见[本版验证记录](docs/verification-v0.4.1.md)和[上版真机记录](docs/verification-v0.4.0.md)。外观仅完成实机只读检查。本版不提供全自动截图。
 
-## 先读目录
+## 运行条件
 
-解压 Windows 包，打开 PowerShell。将下面的占位值换成主机的局域网 IPv4。使用一个单独的项目目录作为工作区。
+- Windows 或 Linux 上的 AI 运行环境可以调用 Python 3.10 及以上版本。常规操作和已转换图片仅需 Python 标准库。可选的本地图片转换需要 Pillow，编码 PS5 的 4K 背景和启动图还需要 ispc_texcomp。
+- PS5 Link 已经在目标主机运行，并将调用端的局域网 IPv4 列入许可名单。默认端口为 `9230`，可以在主机上修改。
+- 游戏列表、启停前的安装核实和安装任务依赖主机本地的 ShadowMount+。应用管理依赖主机本地的 Payload Manager。Skill 仅访问 PS5 Link。原有服务的开放端口和网络配置保持原样。
+- 只用于可信内网。连接使用明文 HTTP，来源 IP 许可与操作确认无法替代身份认证或通信加密。不要映射到公网。
 
-```powershell
-$env:PSLINK_HOST = "<主机的局域网 IPv4>"
-$env:PSLINK_ROOT = "/data/ps5-link"
-.\pslink.exe status
-.\pslink.exe doctor
+## 第一次使用
+
+把 `PS5-Link-Skill-v0.4.1.zip` 中的 `ps5-link` 整个目录放入 AI 已使用的技能目录。仓库内对应 [skills/ps5-link](skills/ps5-link/SKILL.md)。主机程序和开发工具都不需要复制到电脑的技能目录。
+
+```text
+ps5-link/
+├── SKILL.md
+├── agents/openai.yaml
+└── scripts/ps5_link.py
 ```
 
-`status` 显示文件服务版本和任务占用情况。`doctor` 检查工作区是否可读。目录还不存在时，它会列出缺少的目录，直到执行带 `--mkdir` 的上传才会创建。
+向 AI 提供地址后，可以直接说以下几句话。
 
-也可以复制 [示例配置](pslink.example.toml) 为 `ps5.local.toml`，填入地址，然后执行 `.\pslink.exe --config .\ps5.local.toml doctor`。指定 `$env:PSLINK_CONFIG = ".\ps5.local.toml"` 后，该 PowerShell 会话中的后续命令会沿用配置。优先级依次为命令行、环境变量、指定的 TOML 文件、默认值。命令不会自动读取当前目录中的配置。
+- “用 PS5 Link 看看主机上正在运行哪个游戏。”
+- “列出已安装的游戏，找到我指定的标题，先预览启动操作。”
+- “检查刚才的存档备份能不能通过校验。”
 
-## 上传、下载和校验
-
-下面的示例在一个空工作区中操作自己生成的样例文件。所有远程路径都相对于工作区，使用正斜杠。每次示例请选用新的本地文件名。
+在 Skill 目录中也能手动核对连接。把占位地址换成实际的内网地址。Linux 使用 `python3`。
 
 ```powershell
-[IO.File]::WriteAllText("$PWD\demo-v1.ini", "language=zh-Hans" + [char]10)
-.\pslink.exe push demo-v1.ini demo.ini --mkdir --dry-run
-.\pslink.exe push demo-v1.ini demo.ini --mkdir
-.\pslink.exe ls
-.\pslink.exe verify demo-v1.ini demo.ini
-.\pslink.exe pull demo.ini original.ini
+python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" check
+python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 ```
 
-上传默认只新增。文件会先以随机临时名写入目标目录，通过 SHA-256 校验后再改名并回读。下载会读取远端两次，核对本地副本，并在同目录生成 `original.ini.pslink.json`。本地目标或清单已存在时停止。
+也可用当前进程的 `PS5_LINK` 环境变量保存地址。`check` 只读取依赖状态、前台状态、还原保护记录和各类列表。结果不包含游戏名、地址和档案标记。若返回 `simulation: true`，当前连接的是测试服务。连接失败时用 `health` 单独核对版本，用 `services` 检查主机本地依赖。
 
-| 命令 | 用途 |
+若 `check` 返回 `unreachable`，请查看 `operation` 和 `reason`。例如，`health` 阶段的 `refused` 表示指定端口拒绝连接，此时尚未取得服务版本。超时为 `timeout`，连接中断为 `disconnected`，其他网络错误为 `network`。以上结果不能单独证明设备关机或应用未安装。
+
+## 功能与限制
+
+| 范围 | 支持的操作 | 保护措施 |
+| --- | --- | --- |
+| 游戏 | 列表、当前实例、按 Title ID 启动和关闭 | 仅接受已安装的 CUSA 或 PPSA 记录，关闭时再次核对实例编号 |
+| 安装包 | 安装、查任务、卸载 | 仅安装主机本地登记并校验通过的包。只卸载游戏库允许移除的未挂载包，不清除源文件 |
+| 普通应用 | 列表、安装、启动、卸载和启动顺序 | 支持随包示例及主机登记的单文件普通应用。保留系统项、延时项和全局开关 |
+| 外观 | 名称、图标、选中背景、启动图、备份与还原 | 只替换目标游戏已存在的独立文件。修改前要求前台空闲且目标未挂载 |
+| 存档 | 列表、同机快照、导出、校验、还原和中断恢复 | 仅支持同一档案、标题和文件布局。还原前自动生成安全快照 |
+| 文件 | 传入、取回、目录导出、列出和校验 | 工作区默认新建。支持按游戏读取日志、传输普通数据和备份后替换配置 |
+
+除 `file delete` 外，变更先给出 `plan` 和 `confirm`。核对授权和影响后，在原命令末尾追加 `--apply <confirm>`，有效期为 120 秒。目标内容或状态变化后需要重新预览。返回 `uncertain` 时先查询结果，避免重复执行。
+
+用 `game status --title ID` 可查指定标题。如果另一个游戏在前台，会返回 `other_foreground: true`，同时隐藏该实例编号。
+
+**关闭游戏前请先保存进度。** 检查到前台实例只能说明系统识别到该应用。即使没有进行游戏操作，游戏启动或退出时也可能写入存档。快照保存在同一台主机，无法防范整盘丢失。校验通过只能确认文件一致，游戏内读档仍需单独验证。
+
+## 导出到电脑
+
+`game export 标题 新文件.zip` 将标题下可访问的普通游戏数据目录按原结构导出，可用 `--root` 选择单个位置。该范围不含系统安装区。用 `save backups --title 标题` 查询已有快照，再用 `save export 快照编号 新文件.zip` 单独导出存档。两个命令都在当前电脑写入文件，校验后发布，不覆盖已有 ZIP。见 [导出说明](skills/ps5-link/SKILL.md#导出游戏目录和存档到电脑)。
+
+## 删除、移动和改名
+
+`file move 源路径 完整目标路径` 支持文件和整目录移动，同一目录下使用新名称即可改名。目标父目录须存在，跨卷或同名时会停止。
+
+`file delete 路径` 删除单个文件或空目录。只有显式使用 `file delete 目录 -R` 才会删除整个目录及其内容。**删除命令立即生效，无确认步骤和回收站。** 请勿用删除命令试探目标是否存在。 不支持删除或移动整个游戏根目录。
+
+## 上传时设置文件权限
+
+`file put 远程文件 本地文件 --mode 0644` 在上传时设置权限。替换游戏文件时可以同时传入 `--replace 原文件SHA256` 和 `--mode 0755`。省略权限时新文件默认 0600，替换保留原权限。支持三位和带前导零的四位八进制普通权限，最终回执包含内容摘要与实测权限。
+
+## 文件和目录权限
+
+`file stat 路径` 查看权限，`file chmod 路径 0755` 只改指定项。需要递归时，用 `file chmod 目录 0755 -R --file-mode 0644` 分别设置目录和文件。省略文件模式时全部使用同一模式。核对预览后在原命令后追加 `--apply 确认值`。单次最多 2048 项。
+
+## 反复编译测试
+
+用 `build switch 清单.json` 预览并应用一组文件，用 `build verify 快照ID` 核实内容与权限。测试效果不符合预期时，`build rollback 快照ID` 可以恢复原件。以后用 `build use 快照ID` 从主机缓存再切回来。切换失败时自动尝试回退，中断后用 `build recover` 核对恢复。详见 [清单示例](skills/ps5-link/SKILL.md#切换测试版本)。
+
+`game follow 文件名` 返回日志行和游标，下一次带 `--cursor 游标` 可跨一次轮转续读。旧文件已丢失时会报告 gap。
+
+## 游戏日志和配置
+
+同一地址下，依次执行 `game data`、`game logs`、`game log 文件名 --lines 40`。默认使用运行中的游戏，另可指定 `--title ID`。用 `file get 绝对路径 本地新文件` 读配置。写入新文件用 `file put 绝对路径 本地文件`，替换需要另外提供 `--replace 原文件SHA256` 并确认。范围和恢复流程见 [Skill](skills/ps5-link/SKILL.md)。
+
+## 当前界面
+
+`screen status` 在同一端口报告运行中游戏的标题、名称、实例号，以及当前焦点应用。PS5 主界面可以与仍在运行的游戏同时存在。焦点切换中或系统查询失败时返回 `unknown`。这项查询不会生成截图、操作控制器或读取相册。
+
+## 外观与普通应用
+
+先用 `appearance inspect ID` 检查实际文件。名称与三张图片独立修改，每次变更都产生可回退的快照。文件校验通过后还需从 PS5 桌面和启动画面确认效果。此版本不会重新注册标题、改写系统数据库或重打包 PKG。对于没有独立文件的游戏，相关操作会停止。
+
+| 需求 | 命令示例（使用自己的标题编号和文件） |
 | --- | --- |
-| `status` | 检查文件服务、版本和当前任务 |
-| `doctor` | 只读检查目录和传输条件，不试写 |
-| `ls [目录]` | 列出文件名、类型和大小，默认工作区根目录 |
-| `push 本地 远程` | 新增文件。可用 `--mkdir` 建目录、`--dry-run` 预览、`--restore` 核对备份清单 |
-| `pull 远程 本地` | 下载备份并生成清单 |
-| `verify 本地 远程` | 比较字节数和 SHA-256 |
+| 修改简体中文名称 | `appearance rename PPSA12345 "新名称" --language zh-Hans` |
+| 更换图标 | `appearance image PPSA12345 icon icon.png` |
+| 更换选中时背景 | `appearance image PPSA12345 cover cover.jpg` |
+| 更换启动图 | `appearance image PPSA12345 splash splash.jpg` |
+| 查备份与还原 | `appearance backups PPSA12345` 和 `appearance restore PPSA12345 快照号` |
 
-## 修改并还原配置
+普通应用需要由机主在主机本地登记模块名、文件名及文件摘要。安装后不会自动运行或加入启动项。自动启动支持加入、移除、在普通应用之前或之后插入、在同一段内按序号移动。使用前参阅 [Skill 命令和限制](skills/ps5-link/SKILL.md)。
 
-只在工作区由你独占写入时操作。先检查预览，确认目标路径、旧哈希和备份文件名。下面使用刚才备份的哈希作为修改前提，若远端已变化，程序会停止。
+## 开发与验证
 
-```powershell
-[IO.File]::WriteAllText("$PWD\demo-v2.ini", "language=en" + [char]10)
-$old = (Get-Content .\original.ini.pslink.json -Raw -Encoding UTF8 | ConvertFrom-Json).sha256
-.\pslink.exe push demo-v2.ini demo.ini --replace-text $old --backup before-change.ini --dry-run
-.\pslink.exe push demo-v2.ini demo.ini --replace-text $old --backup before-change.ini
-```
-
-确认修改成功后，用新文件的哈希保护还原操作。`--restore` 先核对 `original.ini.pslink.json` 中的相对路径、字节数和 SHA-256。当前版本也会保留一份备份。
-
-```powershell
-$current = (Get-FileHash .\demo-v2.ini -Algorithm SHA256).Hash
-.\pslink.exe push original.ini demo.ini --restore --replace-text $current --backup before-restore.ini --dry-run
-.\pslink.exe push original.ini demo.ini --restore --replace-text $current --backup before-restore.ini
-.\pslink.exe verify original.ini demo.ini
-```
-
-如果远端目标已经不存在，可执行 `push original.ini demo.ini --restore --dry-run`，确认后去掉 `--dry-run`。备份清单不包含主机地址或绝对工作目录，请在还原前核对 `status` 中的主机和工作区。
-
-## 边界和故障处理
-
-- 文件服务使用 HTTP 明文通信，仅用于受信任的局域网。本工具只接受私网或回环 IPv4，默认端口为 `8888`。它不使用代理、不跟随重定向、不自动启动服务。
-- 写入仅对已验证的 WFM v1.18 开放。请把 `--root` 设为 `/data` 下的单独目录，避免其他客户端同时写同一目标。程序拒绝穿过符号链接，拒绝向常见存档目录和 `.sav` 文件写入。它无法识别所有游戏的存档格式。
-- `--replace-text` 仅支持不超过 1 MiB、无 NUL 的 UTF-8 文件，扩展名为 `ini`、`cfg`、`txt`、`json`、`yaml`、`yml`、`conf` 或 `xml`。保持新旧文件的 BOM 和换行风格一致。二进制文件需使用新文件名。
-- 单次处理一个文件。遇到任务占用时等待该任务结束再操作。传输中断后，先运行 `ls` 和 `verify`。看到 `pslink-*.part` 时核实文件归属，程序不会自动删除它或重试写入。
-- 加上 `--json` 可以读取结构化结果。脚本应先检查退出码和 `ok`，再使用 `result`。退出码为 `7` 时提交结果未知，先核实远程内容。
-
-| 退出码 | 含义 |
-| --- | --- |
-| 0 | 操作成功，包括预览和无需修改 |
-| 2 | 参数、路径或文件格式无效 |
-| 3 | 文件服务不可达或超时 |
-| 4 | 冲突、任务占用或文件状态变化 |
-| 5 | 内容或长度不一致 |
-| 6 | 服务错误、响应不符合预期或版本未验证 |
-| 7 | 无法确定写入结果 |
-| 8 | 本地文件操作失败 |
-
-## 从源码构建
-
-使用 Rust 1.90 或更新版本，在仓库根目录执行以下命令。Windows 单文件打包需要 Python 3.10+ 和 x64 MSVC 工具链。
-
-```powershell
-cargo test --workspace --locked
-cargo build --release --locked
-python tools/package.py
-```
-
-普通构建的命令行位于 `target/release/`，Windows 打包输出位于 `dist/`。参见[设计与验收标准](docs/design.md)、[实机测试报告](docs/verification-v0.1.0.md)和[贡献流程](CONTRIBUTING.md)。
+参见[架构和构建](docs/design.md)、[测试矩阵](docs/verification-v0.4.1.md)和[贡献流程](CONTRIBUTING.md)。源仓库的 `docs/v0.1.0.md` 保留了旧版 Rust 文件工具说明。v0.4.1 的 Skill 不依赖该工具。

@@ -1,0 +1,4 @@
+interface:
+  display_name: "PS5 Link"
+  short_description: "从 Windows 或 P330 通过一个局域网端口管理 PS5 游戏、存档和应用"
+  default_prompt: "使用 $ps5-link 核对 PS5 的连接和当前游戏状态，再按我指定的操作执行并复查结果。"

@@ -80,10 +80,14 @@ def main() -> None:
 
     # 明确列举公开文件，禁止把本机配置、运行日志和样例数据带入压缩包。
     docs = [
-        "README.md", "CONTRIBUTING.md", "pslink.example.toml",
-        "docs/design.md", f"docs/verification-v{version}.md",
+        "CONTRIBUTING.md", "pslink.example.toml", f"docs/verification-v{version}.md",
     ]
     content = {name: (ROOT / name).read_bytes() for name in docs}
+    # 保留旧版发行包内原有的相对路径，避免引用主分支的新版说明。
+    legacy = (ROOT / f"docs/v{version}.md").read_text(encoding="utf-8")
+    legacy = legacy.replace("(../", "(").replace(f"(design-v{version}.md)", "(docs/design.md)")
+    content["README.md"] = legacy.replace("(verification-", "(docs/verification-").encode("utf-8")
+    content["docs/design.md"] = (ROOT / f"docs/design-v{version}.md").read_bytes()
     content["pslink.exe"] = binary.read_bytes()
     for private in (ROOT, cargo_home, Path.home()):
         for value in (str(private), private.as_posix()):

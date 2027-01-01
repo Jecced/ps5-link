@@ -1,0 +1,8 @@
+/* 仅接受已审核的两个离线工具。测试构建使用无执行能力的样例字节。 */
+#ifdef PSL_TEST
+#define CLOCK_HASH "8ed9fe44145b56019c70cb2714722fffc5179c7d705457efc7f8ba646edb9989"
+#define SPACE_HASH "0efbc06eb149ea9d0fcb12b4d869b9c5ec35e840c0b8ef38f7fdebebb931871c"
+#else
+#define CLOCK_HASH "90bea97a0e5157c4123bb5717b3aa86d7c6c9398c8fe2a5763e826f240e8f948"
+#define SPACE_HASH "4aaf59185be92d92b78b327db757aca63cbd474c0d1e0c74cc5bcd8b7a4f6eee"
+#endif

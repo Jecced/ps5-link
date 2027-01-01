@@ -3,6 +3,11 @@
 .env.*
 !.env.example
 *.local.toml
+*.local.json
+peers.txt
+verified-games.json
+approved-apps.json
+/snapshots/
 secrets/
 pairing.json
 *.key
@@ -18,6 +23,9 @@ pairing.json
 
 # 构建输出和编辑器配置
 /target/
+*.elf
+__pycache__/
+*.py[cod]
 /dist/
 node_modules/
 .idea/
