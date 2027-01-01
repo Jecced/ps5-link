@@ -386,7 +386,8 @@ static J *order_edit(Request *r, const Order *old) {
     Order next = *old;
     int index = index_of(old, slot);
     const Module *m = lookup(name);
-    if (IS(r->path, API "payload/move")) {
+    if (IS(r->path, API "payload/move") ||
+        (IS(r->path, API "payload/enable") && m && index >= 0 && (after || ITEM(r->body, "before")))) {
         bool absolute = ITEM(r->body, "position") != NULL;
         if (absolute + after + (ITEM(r->body, "before") != NULL) != 1)
             return error_msg("input", "请选择一种排序方式");
@@ -514,8 +515,25 @@ J *payload_api(Request *r) {
     snprintf(slot, sizeof(slot), "local/%s", m->name);
     if (IS(r->path, API "payload/install"))
         return install_module(m, slot, false, &order);
-    if (IS(r->path, API "payload/uninstall"))
-        return install_module(m, slot, true, &order);
+    if (IS(r->path, API "payload/uninstall")) {
+        if (index_of(&order, slot) < 0)
+            return install_module(m, slot, true, &order);
+        if (module_state(m) != 1 || !own_folder(m))
+            return error_msg("protected", "应用目录或摘要不匹配，未改动自启动");
+        Request disable = *r;
+        disable.path = API "payload/disable";
+        J *edit = order_edit(&disable, &order);
+        if (!TRUEVAL(ITEM(edit, "verified")))
+            return edit;
+        Order current;
+        J *out = fetch_order(&current) && index_of(&current, slot) < 0
+                     ? install_module(m, slot, true, &current)
+                     : unconfirmed("移除自启动后列表状态变化，未继续卸载");
+        BOOL(out, "autostart_removed", true);
+        STR(out, "order_backup", strval(edit, "backup"));
+        DROP(edit);
+        return out;
+    }
     if (IS(r->path, API "payload/launch"))
         return launch_tool(m);
     return error_msg("route", "未知应用操作");

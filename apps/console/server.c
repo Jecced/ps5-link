@@ -139,8 +139,8 @@ static J *dispatch(Request *r) {
         (IS(r->path, API "game/launch") || IS(r->path, API "file/begin") || IS(r->path, API "file/commit") ||
          IS(r->path, API "file/delete") || IS(r->path, API "file/move") || IS(r->path, API "file/chmod") ||
          IS(r->path, API "package/install") || IS(r->path, API "package/uninstall") ||
-         !strncmp(r->path, API "appearance/", sizeof(API "appearance/") - 1) ||
-         IS(r->path, API "save/restore")))
+         IS(r->path, API "appearance/rename") || IS(r->path, API "appearance/image") ||
+         IS(r->path, API "appearance/restore") || IS(r->path, API "save/restore")))
         return error_msg("conflict", "测试版本切换未完成，请先检查 build list 和 build recover");
     /* 未完成的还原需要先回查。仍可查询、关闭当前游戏和恢复。 */
     if ((IS(r->path, API "game/launch") || IS(r->path, API "package/install") ||

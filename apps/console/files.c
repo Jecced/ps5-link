@@ -793,12 +793,16 @@ static J *begin(Request *r, const char *name, const char *path, bool ready) {
     mode_t previous_mode = 0;
     const char *previous = strval(r->body, "previous");
     char automatic[65];
-    if (ITEM(r->body, "replace")) {
-        if (!TRUEVAL(ITEM(r->body, "replace")) || ITEM(r->body, "previous") || *name != '/')
-            return error_msg("input", "自动核对原件只适用于游戏文件");
-        if (!file_digest(path, automatic, NULL))
-            return error_msg("conflict", "无法读取替换原件，请核对路径和权限");
-        previous = automatic;
+    bool upsert = ITEM(r->body, "upsert") != NULL;
+    if (upsert || ITEM(r->body, "replace")) {
+        if (!TRUEVAL(ITEM(r->body, upsert ? "upsert" : "replace")) || ITEM(r->body, "previous") ||
+            *name != '/' || (upsert && (ITEM(r->body, "replace") || game_program(name))))
+            return error_msg("input", "自动核对原件只适用于游戏数据，不能组合多种替换方式");
+        if (!upsert || !missing(path)) {
+            if (!file_digest(path, automatic, NULL))
+                return error_msg("conflict", "无法读取替换原件，请核对路径和权限");
+            previous = automatic;
+        }
     }
     if (ITEM(r->body, "previous") || *previous) {
         char actual[65];
@@ -979,7 +983,69 @@ static J *commit(void) {
     memset(&transfer, 0, sizeof(transfer));
     return out;
 }
-/* 权限只在单次请求内临时调整，不跨上传分段等待。只操作本游戏内的直接父目录。 */
+/* 只在本次请求内调整直接父目录的属主权限，结束时按对象身份恢复。 */
+static J *prepare_parent(TreeItem *parent, const char *name, mode_t add, const struct stat *expected) {
+    if (*name != '/')
+        return NULL;
+    const char *leaf = strrchr(name, '/');
+    char path[512];
+    if (strlen(name) >= 510 || leaf == name || !path_part(leaf + 1))
+        return error_msg("input", "游戏文件名无效");
+    memcpy(parent->name, name, (size_t)(leaf - name));
+    if (!game_path(path, parent->name, true) || lstat(path, &parent->st) || !S_ISDIR(parent->st.st_mode))
+        return error_msg("input", "游戏父目录无效");
+    if (expected && !same_object(&parent->st, expected))
+        return error_msg("conflict", "上传期间父目录已替换，未写入");
+    mode_t old = parent->st.st_mode & 07777;
+    if ((old & add) != add && !(old & 07000) && parent->st.st_uid == geteuid()) {
+        object_tag(&parent->st, parent->tag);
+        parent->wanted = old | add;
+        if (!set_one(parent, false))
+            return error_msg("io", "无法临时设置游戏目录的属主权限");
+    }
+    return NULL;
+}
+static J *finish_parent(TreeItem *parent, J *result, bool destination) {
+    if (!parent->changed)
+        return result;
+    bool restored = set_one(parent, true);
+    if (!restored) {
+        J *failure = unconfirmed("父目录权限恢复未核实，请核对目录及文件状态");
+        if (*strval(result, "backup"))
+            STR(failure, "backup", strval(result, "backup"));
+        if (ITEM(result, "destination_parent_restored")) {
+            BOOL(failure, "destination_parent_restored",
+                 TRUEVAL(ITEM(result, "destination_parent_restored")));
+            STR(failure, "destination_parent_path", strval(result, "destination_parent_path"));
+            STR(failure, "destination_parent_mode", strval(result, "destination_parent_mode"));
+        }
+        if (ITEM(result, "removed"))
+            NUM(failure, "removed", integer(result, "removed", 0));
+        DROP(result);
+        result = failure;
+    }
+    BOOL(result, destination ? "destination_parent_restored" : "parent_restored", restored);
+    STR(result, destination ? "destination_parent_path" : "parent_path", parent->name);
+    mode_string(result, destination ? "destination_parent_mode" : "parent_mode", parent->st.st_mode);
+    return result;
+}
+static J *change_with_access(Request *r) {
+    bool moving = IS(r->path, API "file/move");
+    const char *from = strval(r->body, moving ? "name" : "path");
+    const char *to = strval(r->body, "destination");
+    size_t n = strlen(from);
+    if (!n || title_root(from) ||
+        (moving && (!*to || title_root(to) || (!strncmp(from, to, n) && to[n] == '/'))))
+        return error_msg("input", "不能操作整个标题根目录或移入自身");
+    TreeItem src = {0}, dst = {0};
+    J *result = prepare_parent(&src, from, 0300, NULL);
+    if (!result && moving)
+        result = prepare_parent(&dst, to, 0300, NULL);
+    if (!result)
+        result = change_path(r);
+    result = finish_parent(&dst, result, true);
+    return finish_parent(&src, result, false);
+}
 static J *upload_request(Request *r, bool finish, bool ready) {
     const char *name = finish ? transfer.name : strval(r->body, "name");
     char path[512];
@@ -990,28 +1056,9 @@ static J *upload_request(Request *r, bool finish, bool ready) {
         return error_msg("busy", "已有文件正在上传");
     if (finish && transfer.offset != transfer.size)
         return error_msg("conflict", "尚未上传完整文件");
-    if (*name == '/') {
-        const char *leaf = strrchr(name, '/');
-        if (strlen(name) >= 510 || !path_part(leaf + 1) || leaf == name)
-            goto invalid;
-        memcpy(parent.name, name, (size_t)(leaf - name));
-        if (!game_path(path, parent.name, true) || lstat(path, &parent.st) || !S_ISDIR(parent.st.st_mode))
-            goto invalid;
-        if (finish && !same_object(&parent.st, &transfer.parent)) {
-            close_upload();
-            return error_msg("conflict", "上传期间父目录已替换，未写入");
-        }
-        mode_t add = finish ? 0300 : 0100;
-        mode_t old = parent.st.st_mode & 07777;
-        if ((old & add) != add && !(old & 07000) && parent.st.st_uid == geteuid()) {
-            object_tag(&parent.st, parent.tag);
-            parent.wanted = old | add;
-            if (!set_one(&parent, false)) {
-                result = error_msg("io", "无法临时设置游戏目录的属主权限");
-                goto done;
-            }
-        }
-    }
+    result = prepare_parent(&parent, name, finish ? 0300 : 0100, finish ? &transfer.parent : NULL);
+    if (result)
+        goto done;
     if (finish)
         result = commit();
     else if (path_for(path, name)) {
@@ -1025,19 +1072,7 @@ static J *upload_request(Request *r, bool finish, bool ready) {
 invalid:
     result = error_msg("input", "游戏目录或文件路径无效，未写入");
 done:
-    if (parent.changed) {
-        bool restored = set_one(&parent, true);
-        if (!restored) {
-            J *failure = unconfirmed("父目录权限恢复未核实，请核对目录及文件状态");
-            if (*strval(result, "backup"))
-                STR(failure, "backup", strval(result, "backup"));
-            DROP(result);
-            result = failure;
-        }
-        BOOL(result, "parent_restored", restored);
-        STR(result, "parent_path", parent.name);
-        mode_string(result, "parent_mode", parent.st.st_mode);
-    }
+    result = finish_parent(&parent, result, false);
     if ((finish || started) && *transfer.token && !TRUEVAL(ITEM(result, "ok")))
         close_upload();
     return result;
@@ -1047,7 +1082,7 @@ J *file_api(Request *r) {
     if (state < 0)
         return error_msg("io", "无法打开文件工作区");
     if (IS(r->path, API "file/delete") || IS(r->path, API "file/move"))
-        return change_path(r);
+        return change_with_access(r);
     if (IS(r->path, API "file/stat") || IS(r->path, API "file/chmod"))
         return permissions(r);
     if (IS(r->path, API "file/export-roots"))

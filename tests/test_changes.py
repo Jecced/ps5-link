@@ -38,6 +38,10 @@ class Changes(unittest.TestCase):
 
     def setUp(self):
         f = self.f
+        # 测试进程共享临时工作区，隔离各用例的外观备份数量。
+        history = f.state / "appearance"
+        if history.exists():
+            history.rename(f.state / ("previous-" + self._testMethodName))
         self.meta = f.base / "user/appmeta" / TITLE
         self.sys = f.base / "user/app" / TITLE / "sce_sys"
         self.source = f.base / "data/homebrew" / TITLE / "sce_sys"
@@ -80,10 +84,8 @@ class Changes(unittest.TestCase):
         self.assertEqual(self.f.order.split(",")[2], "local/timer")
         self.cli("payload", "move", "timer", "--position", "2")
         self.assertEqual(self.f.order.split(",")[1], "local/timer")
-        self.assertEqual(self.cli("payload", "uninstall", "timer", code=6)["code"], "protected")
-        self.cli("payload", "disable", "timer")
+        self.assertTrue(self.cli("payload", "uninstall", "timer")["autostart_removed"])
         self.assertEqual(self.f.order, BASE_ORDER)
-        self.cli("payload", "uninstall", "timer")
         self.assertFalse(self.f.slots)
         self.assertTrue((self.f.state / "files/timer.elf").exists())
 
@@ -136,7 +138,7 @@ class Changes(unittest.TestCase):
             self.assertEqual(meta["localizedParameters"]["en-US"]["titleName"], "original")
             self.assertEqual(meta["unrelated"], [9, 8])
         self.assertIn(result["backup"], {x["snapshot"] for x in self.cli("appearance", "backups", TITLE)["backups"]})
-        self.cli("appearance", "restore", TITLE, result["backup"])
+        self.cli("appearance", "restore", TITLE)
         self.assertTrue(all((d / "param.json").read_bytes() == self.original for d in self.dirs))
 
     def test_images(self):
@@ -150,6 +152,8 @@ class Changes(unittest.TestCase):
                 for d in self.dirs:
                     self.assertEqual((d / name).read_bytes(), src.read_bytes())
                 self.assertEqual(self.cli(*args)["action"], "unchanged")
+                if kind != "icon":
+                    self.cli("appearance", "restore", TITLE, code=4)
                 self.cli("appearance", "restore", TITLE, result["backup"])
                 self.assertTrue(all((d / name).read_bytes() == b"original " + name.encode() for d in self.dirs))
 
@@ -188,7 +192,8 @@ class Changes(unittest.TestCase):
         self.assertTrue(self.cli("check", code=4)["appearance_pending"])
         self.cli("game", "launch", TITLE, code=4)
         self.cli("appearance", "rename", TITLE, "阻止", code=4)
-        self.cli("appearance", "restore", TITLE, r["backup"])
+        self.cli("appearance", "restore", NEW, code=4)
+        self.cli("appearance", "restore", TITLE)
         self.assertFalse(marker.exists())
         self.assertTrue(all((d / "param.json").read_bytes() == self.original for d in self.dirs))
 

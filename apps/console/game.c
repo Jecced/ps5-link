@@ -198,7 +198,8 @@ J *game_api(Request *r) {
     if (!is_title(id))
         return error_msg("input", "只支持 CUSA 或 PPSA 加五位数字");
     if (closing) {
-        if (!before.app || !IS(id, before.title) || integer(r->body, "session", -1) != before.app)
+        if (!before.app || !IS(id, before.title) ||
+            (ITEM(r->body, "session") && integer(r->body, "session", -1) != before.app))
             return error_msg("conflict", "前台标题或实例不匹配，未执行关闭");
     } else if (before.app) {
         if (IS(before.title, id))

@@ -604,11 +604,12 @@ static J *operations(Request *r, FileSet *live, FileSet *stored) {
     }
     if (IS(r->path, API "save/recover")) {
         J *p = pending ? read_protection() : NULL;
-        bool valid = p && IS(id, strval(p, "snapshot")) && hex_id(id, 32);
+        const char *key = strval(p, "snapshot");
+        bool valid = p && hex_id(key, 32) && (!ITEM(r->body, "snapshot") || IS(id, key));
+        J *out = valid ? handle_snapshot(r, key, stored, live, true)
+                       : error_msg("conflict", "找不到匹配的还原保护记录");
         DROP(p);
-        if (!valid)
-            return error_msg("conflict", "请提供保护记录中的原始备份编号");
-        return handle_snapshot(r, id, stored, live, true);
+        return out;
     }
     if (pending)
         return error_msg("conflict", "存在未完成还原，请先查看 save pending");

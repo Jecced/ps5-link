@@ -83,7 +83,7 @@ class FullFlow(unittest.TestCase):
                 path.unlink()
 
     def test_01_health_and_game(self):
-        self.assertEqual(self.call("health")["version"], "0.5.0")
+        self.assertEqual(self.call("health")["version"], "0.5.1")
         services = self.call("services")
         self.assertTrue(services["payload_manager"] and services["game_library"])
         self.assertEqual([x["title"] for x in self.call("game", "list")["games"]], [TITLE])
@@ -106,7 +106,8 @@ class FullFlow(unittest.TestCase):
         self.rejected("game/launch", {"title": NEW}, "conflict")
         self.rejected("save/backup", {"title": TITLE}, "busy")
         self.assertEqual(self.call("game", "launch", TITLE)["action"], "unchanged")
-        result = self.execute("game", "close", TITLE, "--session", str(running["session"]))
+        self.rejected("game/close", {"title": NEW}, "conflict")
+        result = self.execute("game", "close", TITLE)
         self.assertEqual(result["closed"], TITLE)
         self.assertFalse(self.call("game", "status")["running"])
         stopped = self.call("game", "status", "--title", TITLE)
@@ -170,17 +171,17 @@ class FullFlow(unittest.TestCase):
         for app in ("pslinkclock", "pslinkspace"):
             for action in ("install", "launch", "enable"):
                 self.assertTrue(self.execute("payload", action, app)["verified"])
-            self.rejected("payload/uninstall", {"module":app}, "protected")
-        order = self.execute("payload","move","pslinkspace","--before","pslinkclock")
+        order = self.execute("payload","enable","pslinkspace","--before","pslinkclock")
         self.assertEqual(order["order"][-2:], ["local/pslinkspace","local/pslinkclock"])
         for app in ("pslinkclock", "pslinkspace"):
-            self.assertTrue(self.execute("payload", "disable", app)["verified"])
             extra = self.fixture.modules / app / "user-file"
             extra.write_bytes(b"untouched")
             self.rejected("payload/uninstall", {"module":app}, "protected")
             self.assertEqual(extra.read_bytes(),b"untouched")
+            self.assertIn("local/" + app,self.fixture.order.split(","))
             extra.unlink()
-            self.assertTrue(self.execute("payload", "uninstall", app)["verified"])
+            removed = self.execute("payload", "uninstall", app)
+            self.assertTrue(removed["verified"] and removed["autostart_removed"] and removed["order_backup"])
         self.assertEqual(self.fixture.order, BASE_ORDER)
         self.assertEqual(self.fixture.slots, {})
 
@@ -272,7 +273,9 @@ class FullFlow(unittest.TestCase):
         self.rejected("payload/launch", {"module": "pslinkclock"}, "conflict")
         self.rejected("save/backup", {"title": TITLE}, "conflict")
         self.rejected("save/restore", {"snapshot": key}, "conflict")
-        self.assertTrue(self.execute("save", "recover", key)["verified"])
+        self.rejected("save/recover", {"snapshot": "a"*32}, "conflict")
+        self.assertTrue(self.execute("save", "recover")["verified"])
+        self.rejected("save/recover", {}, "conflict")
         self.assertFalse(journal.exists())
         self.assertEqual(live.read_bytes(), INITIAL)
 
@@ -395,7 +398,7 @@ class FullFlow(unittest.TestCase):
         self.assertEqual(listing["directory_status"]["data"], {"listed": True, "files": 0, "directories": 1,
                                                               "mode": format((root/"data").stat().st_mode & 0o777, "04o")})
         self.assertEqual(self.call("file", "info", first["name"])["sha256"], first["sha256"])
-        self.call("file", "put", first["name"], src, code=4)
+        self.call("file", "put", first["name"], src, "--new-only", code=4)
         src.write_bytes(b"beta")
         self.call("file", "put", first["name"], src, "--replace", "f"*64, code=4)
         replaced = self.execute("file", "put", first["name"], src, "--replace", first["sha256"])
@@ -835,6 +838,7 @@ class FullFlow(unittest.TestCase):
             if flag == "stop":
                 self.assertTrue(self.call("build","list")["pending"])
                 self.call("check",code=4)
+                self.assertIsInstance(self.call("appearance","backups",TITLE)["backups"], list)
                 self.assertEqual(a.read_bytes(),b"test-a.bin")
                 self.assertTrue(self.execute("build","recover")["rolled_back"])
             else:
@@ -1005,9 +1009,9 @@ class FullFlow(unittest.TestCase):
                 made = self.call(*args,"--mode","0644")
                 self.assertTrue(made["parent_restored"])
                 self.assertEqual(folder.stat().st_mode & 0o777,mode)
-                self.call(*args,code=4)
+                self.call(*args,"--new-only",code=4)
                 src.write_bytes(b"updated")
-                reply = self.call(*args,"--replace")
+                reply = self.call(*args)
                 self.assertTrue(reply["verified"] and reply["parent_restored"])
                 self.assertEqual((reply["mode"],reply["previous"]),("0644",made["sha256"]))
                 self.assertEqual((self.fixture.state/"files"/reply["backup"]).read_bytes(),b"baseline")
@@ -1038,6 +1042,31 @@ class FullFlow(unittest.TestCase):
             self.assertFalse((folder/"settings.ini").exists())
         finally:
             folder.chmod(0o700)
+
+    def test_07z_move_delete_parent_access(self):
+        root = self.fixture.base / "data/PPSA74129"
+        base = "/data/PPSA74129/"
+        src, dst = root / "players", root / "copies"
+        src.mkdir(parents=True)
+        dst.mkdir()
+        (src / "one").write_bytes(b"test")
+        (dst / "used").write_bytes(b"keep")
+        src.chmod(0o500)
+        dst.chmod(0o555)
+        try:
+            move = ("file","move",base+"players/one")
+            self.call(*move,base+"copies/used",code=4)
+            self.assertEqual((dst / "used").read_bytes(), b"keep")
+            self.assertEqual((src.stat().st_mode & 0o777,dst.stat().st_mode & 0o777),(0o500,0o555))
+            result = self.call(*move,base+"copies/two")
+            self.assertTrue(result["parent_restored"] and result["destination_parent_restored"])
+            self.assertEqual((dst / "two").read_bytes(), b"test")
+            self.assertTrue(self.call("file","move",base+"copies/two",base+"copies/three")["parent_restored"])
+            self.assertTrue(self.call("file","delete",base+"copies/three")["parent_restored"])
+            self.assertEqual((src.stat().st_mode & 0o777,dst.stat().st_mode & 0o777),(0o500,0o555))
+        finally:
+            src.chmod(0o700)
+            dst.chmod(0o700)
 
     def test_08_wrong_service_headers(self):
         for headers in ({}, {"X-PSLink":"2"}, {"X-PSLink":"3","Origin":"https://example.invalid"}, {"X-PSLink":"3","Host":"example.invalid"}):

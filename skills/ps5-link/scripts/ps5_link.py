@@ -118,7 +118,7 @@ class Link:
         if self.simulation:
             result["simulation"] = True
         if not result["ok"]:
-            safe = {k: result[k] for k in ("result", "backup", "safety_snapshot", "check_before_retry", "restored", "unverified", "removed", "rolled_back", "build_pending", "parent_restored", "parent_path", "parent_mode", "simulation") if k in result}
+            safe = {k: result[k] for k in ("result", "backup", "safety_snapshot", "check_before_retry", "restored", "unverified", "removed", "rolled_back", "build_pending", "parent_restored", "parent_path", "parent_mode", "destination_parent_restored", "destination_parent_path", "destination_parent_mode", "autostart_removed", "order_backup", "simulation") if k in result}
             raise Failure(str(result.get("code", "service")), str(result.get("message", "请求失败")), safe)
         return result
 
@@ -127,8 +127,8 @@ class Link:
         require(result.get("service") == "ps5-link" and type(result.get("api")) is int
                 and result["api"] == 1 and type(result.get("simulation", False)) is bool
                 and result.get("single_endpoint") is True
-                and result.get("port") == self.port and result.get("version") == "0.5.0",
-                "对端并非兼容的 PS5 Link v0.5.0", "version")
+                and result.get("port") == self.port and result.get("version") == "0.5.1",
+                "对端并非兼容的 PS5 Link v0.5.1", "version")
         self.simulation = result.get("simulation", False)
         return result
 
@@ -420,7 +420,7 @@ class Link:
                 **({"roots": roots} if action == "data" else {"files": logs})}
 
     def push(self, file: Path, name: str, previous: str | bool | None = None,
-             mode: str | None = None, *, source_sha: str | None = None) -> dict:
+             mode: str | None = None, *, upsert: bool = False, source_sha: str | None = None) -> dict:
         size, digest = sha_file(file)
         require(source_sha is None or digest == source_sha, "暂存前构建已变化", "stale")
         params = {"name": name, "bytes": size, "sha256": digest}
@@ -434,6 +434,8 @@ class Link:
             else:
                 require(HASH.fullmatch(previous), "原文件摘要无效")
                 params["previous"] = previous
+        if upsert:
+            params["upsert"] = True
         start = self.call("file/begin", params)
         upload = start.get("upload", "")
         require(isinstance(upload, str) and SNAPSHOT.fullmatch(upload) and start.get("chunk") == CHUNK,
@@ -454,7 +456,7 @@ class Link:
             raise
         done = self.call("file/commit", {"upload": upload})
         require((done.get("bytes"), done.get("sha256")) == (size, digest), "远端校验不一致", "mismatch")
-        target = params.get("mode", done.get("previous_mode") if previous else "0600")
+        target = params.get("mode", done.get("previous_mode") if previous or (upsert and "backup" in done) else "0600")
         require(isinstance(target, str) and re.fullmatch(r"0[0-7]{3}", target)
                 and done.get("mode") == target and done.get("name") == name,
                 "上传权限回执与目标不一致，请用 file stat 回查", "uncertain")
@@ -754,7 +756,7 @@ def switch_build(client: Link, source: Path) -> dict:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.0")
+    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.1")
     p.add_argument("--ps5", default=os.environ.get("PS5_LINK"), metavar="IP:PORT")
     p.add_argument("--timeout", type=int, default=60)
     groups = p.add_subparsers(dest="group", required=True)
@@ -796,7 +798,7 @@ def parser() -> argparse.ArgumentParser:
         cmd = game.add_parser(action)
         cmd.add_argument("title", type=title)
         if action == "close":
-            cmd.add_argument("--session", required=True, type=int)
+            cmd.add_argument("--session", type=int, help="仅关闭指定实例，默认自动核对当前实例")
         if action == "install":
             cmd.add_argument("--wait", type=int, default=0, metavar="SECONDS")
     job = game.add_parser("job")
@@ -828,7 +830,7 @@ def parser() -> argparse.ArgumentParser:
             cmd.add_argument("kind", choices=["icon", "cover", "splash"])
             cmd.add_argument("local", type=Path)
         else:
-            cmd.add_argument("snapshot", type=parsed(SNAPSHOT, "请输入外观备份编号"))
+            cmd.add_argument("snapshot", nargs="?", type=parsed(SNAPSHOT, "请输入外观备份编号"))
     prepare = visual.add_parser("prepare", help="只转换本地图片，不连接主机")
     prepare.add_argument("title", type=title)
     prepare.add_argument("kind", choices=["icon", "cover", "splash"])
@@ -844,7 +846,7 @@ def parser() -> argparse.ArgumentParser:
     save.add_parser("pending")
     for action in ("verify", "restore", "recover"):
         cmd = save.add_parser(action)
-        cmd.add_argument("snapshot", type=parsed(SNAPSHOT, "无效快照编号"))
+        cmd.add_argument("snapshot", nargs="?" if action == "recover" else None, type=parsed(SNAPSHOT, "无效快照编号"))
     for action in ("data", "logs", "log"):
         cmd = game.add_parser(action)
         cmd.add_argument("--title", type=title)
@@ -876,7 +878,9 @@ def parser() -> argparse.ArgumentParser:
         if action == "put":
             cmd.add_argument("--mode", type=parsed(re.compile(r"0?[0-7]{3}"), "权限示例 0644 或 755"),
                              help="上传后文件的八进制权限。新建默认 0600，替换默认继承原权限")
-            cmd.add_argument("--replace", nargs="?", const=True, metavar="OLD_SHA256",
+            policy = cmd.add_mutually_exclusive_group()
+            policy.add_argument("--new-only", action="store_true", help="目标存在时保留原文件并报错")
+            policy.add_argument("--replace", nargs="?", const=True, metavar="OLD_SHA256",
                              type=parsed(HASH, "需要原文件的 SHA-256"), help="替换并自动备份，可指定旧摘要")
     groups.add_parser("exit")
     return p
@@ -1075,7 +1079,9 @@ def run(args: argparse.Namespace) -> dict:
         if action == "tail":
             return client.tail(args.name, args.lines)
         if action == "put":
-            return client.push(args.local, args.name, args.replace, args.mode)
+            upsert = (not args.new_only and args.replace is None and args.name.startswith("/")
+                      and args.name.rsplit("/", 1)[-1].lower() != "eboot.bin")
+            return client.push(args.local, args.name, args.replace, args.mode, upsert=upsert)
         if action == "get":
             return client.pull(args.name, args.local)
         info = client.call("file/info", {"name": args.name})
@@ -1090,6 +1096,18 @@ def run(args: argparse.Namespace) -> dict:
             route = f"package/{action}"
         elif action == "job":
             return client.job_status(args.job, args.title)
+    if route == "appearance/restore" and args.snapshot is None:
+        history = client.call("appearance/backups", {"title": args.title})
+        rows = history.get("backups")
+        require(isinstance(rows, list), "外观备份列表无效", "service")
+        if "pending" in history:
+            require(history.get("pending_title") == args.title, "待恢复记录与目标游戏不匹配", "conflict")
+            key = history["pending"]
+        else:
+            require(len(rows) == 1 and isinstance(rows[0], dict), "没有唯一外观备份，请指定快照号", "conflict")
+            key = rows[0].get("snapshot")
+        require(isinstance(key, str) and SNAPSHOT.fullmatch(key), "外观备份记录无效", "conflict")
+        params["snapshot"] = key
     wait = getattr(args, "wait", 0)
     require(0 <= wait <= 3600, "--wait 须为 0 至 3600 秒")
     result = client.call(route, params)
