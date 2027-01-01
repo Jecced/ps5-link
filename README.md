@@ -1,19 +1,19 @@
 # PS5 Link
 
-PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.4.1 由 PS5 上的一个应用和一份跨平台 Skill 组成。Windows 和 P330 使用相同的三个文件，只需要给 AI 一个 `IP:端口`。不需要 PS5Upload、额外的桌面客户端、常驻代理或 MCP 服务。
+PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.0 由 PS5 上的一个应用和一份跨平台 Skill 组成。Windows 和 P330 使用相同的三个文件，只需要给 AI 一个 `IP:端口`。不需要 PS5Upload、额外的桌面客户端、常驻代理或 MCP 服务。
 
-> **v0.4.1 支持将普通游戏目录和存档快照分别导出为 ZIP。** 上传时仍可指定 `--mode`。见[本版验证记录](docs/verification-v0.4.1.md)和[上版真机记录](docs/verification-v0.4.0.md)。外观仅完成实机只读检查。本版不提供全自动截图。
+> **v0.5.0 的变更命令立即执行。** 主机程序与 Skill 必须同步更新。可直接替换玩家配置，上传自动处理可调整的父目录权限。见[本版验证记录](docs/verification-v0.5.0.md)和[上版真机记录](docs/verification-v0.4.1.md)。
 
 ## 运行条件
 
 - Windows 或 Linux 上的 AI 运行环境可以调用 Python 3.10 及以上版本。常规操作和已转换图片仅需 Python 标准库。可选的本地图片转换需要 Pillow，编码 PS5 的 4K 背景和启动图还需要 ispc_texcomp。
 - PS5 Link 已经在目标主机运行，并将调用端的局域网 IPv4 列入许可名单。默认端口为 `9230`，可以在主机上修改。
 - 游戏列表、启停前的安装核实和安装任务依赖主机本地的 ShadowMount+。应用管理依赖主机本地的 Payload Manager。Skill 仅访问 PS5 Link。原有服务的开放端口和网络配置保持原样。
-- 只用于可信内网。连接使用明文 HTTP，来源 IP 许可与操作确认无法替代身份认证或通信加密。不要映射到公网。
+- 只用于可信内网。连接使用明文 HTTP，来源 IP 许可无法替代身份认证或通信加密。不要映射到公网。
 
 ## 第一次使用
 
-把 `PS5-Link-Skill-v0.4.1.zip` 中的 `ps5-link` 整个目录放入 AI 已使用的技能目录。仓库内对应 [skills/ps5-link](skills/ps5-link/SKILL.md)。主机程序和开发工具都不需要复制到电脑的技能目录。
+把 `PS5-Link-Skill-v0.5.0.zip` 中的 `ps5-link` 整个目录放入 AI 已使用的技能目录。仓库内对应 [skills/ps5-link](skills/ps5-link/SKILL.md)。主机程序和开发工具都不需要复制到电脑的技能目录。
 
 ```text
 ps5-link/
@@ -25,7 +25,7 @@ ps5-link/
 向 AI 提供地址后，可以直接说以下几句话。
 
 - “用 PS5 Link 看看主机上正在运行哪个游戏。”
-- “列出已安装的游戏，找到我指定的标题，先预览启动操作。”
+- “列出已安装的游戏，找到我指定的标题，直接启动。”
 - “检查刚才的存档备份能不能通过校验。”
 
 在 Skill 目录中也能手动核对连接。把占位地址换成实际的内网地址。Linux 使用 `python3`。
@@ -50,7 +50,7 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 | 存档 | 列表、同机快照、导出、校验、还原和中断恢复 | 仅支持同一档案、标题和文件布局。还原前自动生成安全快照 |
 | 文件 | 传入、取回、目录导出、列出和校验 | 工作区默认新建。支持按游戏读取日志、传输普通数据和备份后替换配置 |
 
-除 `file delete` 外，变更先给出 `plan` 和 `confirm`。核对授权和影响后，在原命令末尾追加 `--apply <confirm>`，有效期为 120 秒。目标内容或状态变化后需要重新预览。返回 `uncertain` 时先查询结果，避免重复执行。
+所有变更命令均直接执行。不要用变更命令测试连接。收到 `uncertain` 时先回查，避免重复写入。
 
 用 `game status --title ID` 可查指定标题。如果另一个游戏在前台，会返回 `other_foreground: true`，同时隐藏该实例编号。
 
@@ -68,21 +68,21 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 
 ## 上传时设置文件权限
 
-`file put 远程文件 本地文件 --mode 0644` 在上传时设置权限。替换游戏文件时可以同时传入 `--replace 原文件SHA256` 和 `--mode 0755`。省略权限时新文件默认 0600，替换保留原权限。支持三位和带前导零的四位八进制普通权限，最终回执包含内容摘要与实测权限。
+`file put 远程文件 本地文件 --mode 0644` 新建文件，`file put 游戏配置 本地文件 --replace` 自动核对并备份原件后替换。也可在 --replace 后加旧文件 SHA-256。未指定模式时新建默认 0600，替换继承原权限。上传时可临时补足服务所拥有的直接父目录的属主写入和遍历权限，每次请求结束前恢复。
 
 ## 文件和目录权限
 
-`file stat 路径` 查看权限，`file chmod 路径 0755` 只改指定项。需要递归时，用 `file chmod 目录 0755 -R --file-mode 0644` 分别设置目录和文件。省略文件模式时全部使用同一模式。核对预览后在原命令后追加 `--apply 确认值`。单次最多 2048 项。
+`file stat 路径` 查看权限，`file chmod 路径 0755` 只改指定项。需要递归时，用 `file chmod 目录 0755 -R --file-mode 0644` 分别设置目录和文件。省略文件模式时全部使用同一模式。单次最多 2048 项。
 
 ## 反复编译测试
 
-用 `build switch 清单.json` 预览并应用一组文件，用 `build verify 快照ID` 核实内容与权限。测试效果不符合预期时，`build rollback 快照ID` 可以恢复原件。以后用 `build use 快照ID` 从主机缓存再切回来。切换失败时自动尝试回退，中断后用 `build recover` 核对恢复。详见 [清单示例](skills/ps5-link/SKILL.md#切换测试版本)。
+用 `build switch 清单.json` 应用一组文件，用 `build verify 快照ID` 核实内容与权限。测试效果不符合预期时，`build rollback 快照ID` 可以恢复原件。以后用 `build use 快照ID` 从主机缓存再切回来。切换失败时自动尝试回退，中断后用 `build recover` 核对恢复。详见 [清单示例](skills/ps5-link/SKILL.md#切换测试版本)。
 
 `game follow 文件名` 返回日志行和游标，下一次带 `--cursor 游标` 可跨一次轮转续读。旧文件已丢失时会报告 gap。
 
 ## 游戏日志和配置
 
-同一地址下，依次执行 `game data`、`game logs`、`game log 文件名 --lines 40`。默认使用运行中的游戏，另可指定 `--title ID`。用 `file get 绝对路径 本地新文件` 读配置。写入新文件用 `file put 绝对路径 本地文件`，替换需要另外提供 `--replace 原文件SHA256` 并确认。范围和恢复流程见 [Skill](skills/ps5-link/SKILL.md)。
+同一地址下，依次执行 `game data`、`game logs`、`game log 文件名 --lines 40`。默认使用运行中的游戏，另可指定 `--title ID`。用 `file get 绝对路径 本地新文件` 读配置。写入新文件用 `file put 绝对路径 本地文件`，替换时加 `--replace`。范围和恢复流程见 [Skill](skills/ps5-link/SKILL.md)。
 
 ## 当前界面
 
@@ -104,4 +104,4 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 
 ## 开发与验证
 
-参见[架构和构建](docs/design.md)、[测试矩阵](docs/verification-v0.4.1.md)和[贡献流程](CONTRIBUTING.md)。源仓库的 `docs/v0.1.0.md` 保留了旧版 Rust 文件工具说明。v0.4.1 的 Skill 不依赖该工具。
+参见[架构和构建](docs/design.md)、[测试矩阵](docs/verification-v0.5.0.md)和[贡献流程](CONTRIBUTING.md)。源仓库的 `docs/v0.1.0.md` 保留了旧版 Rust 文件工具说明。v0.5.0 的 Skill 不依赖该工具。

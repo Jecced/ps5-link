@@ -86,8 +86,7 @@ class Fixture:
     def close(self):
         if self.process and self.process.poll() is None:
             try:
-                p = self.link.change("exit", {}, None)
-                self.link.change("exit", {}, p["confirm"])
+                self.link.call("exit")
                 self.process.wait(4)
             except (Failure, subprocess.TimeoutExpired):
                 self.process.terminate()

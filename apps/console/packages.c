@@ -109,19 +109,13 @@ static bool removable(J *game) {
            cJSON_IsFalse(ITEM(game, "mounted"));
 }
 
-static J *install(Request *r, const char *id, Package *pkg) {
+static J *install(const char *id, Package *pkg) {
     if (!package_for(id, pkg))
         return error_msg("unverified", "主机本地没有该标题的实测包记录");
     if (!space_for(USER, pkg->bytes))
         return error_msg("space", "安装空间不足或无法核对剩余空间");
     if (!package_matches(pkg))
         return error_msg("mismatch", "安装包缺失，或长度与 SHA-256 不匹配");
-    J *plan = success("package/install"), *out = NULL;
-    STR(plan, "title", id);
-    STR(plan, "sha256", pkg->sha);
-    NUM(plan, "bytes", (double)pkg->bytes);
-    if (!authorized(r, plan, &out))
-        return out;
     J *record = NULL;
     int exists = installed(id, &record);
     DROP(record);
@@ -134,7 +128,7 @@ static J *install(Request *r, const char *id, Package *pkg) {
     DROP(res);
     if (number <= 0)
         return unconfirmed("未收到任务编号，请通过安装状态和游戏列表核实");
-    out = success("package/install");
+    J *out = success("package/install");
     STR(out, "title", id);
     NUM(out, "job", number);
     BOOL(out, "accepted", true);
@@ -142,20 +136,9 @@ static J *install(Request *r, const char *id, Package *pkg) {
     return out;
 }
 
-static J *uninstall(Request *r, const char *id, J *game) {
+static J *uninstall(const char *id, J *game) {
     if (!removable(game))
         return error_msg("protected", "只接受游戏库明确允许卸载的未挂载安装包，保留文件夹和镜像");
-    J *plan = success("package/uninstall"), *out = NULL;
-    STR(plan, "title", id);
-    STR(plan, "name", strval(game, "title_name"));
-    STR(plan, "version", strval(game, "version"));
-    STR(plan, "content_id", strval(game, "content_id"));
-    STR(plan, "warning", "将卸载该标题的应用及关联游戏内容。不会发出删除存档或安装源文件的请求");
-    J *stamp = ITEM(game, "install_time");
-    if (stamp)
-        PUT(plan, "installed_at", cJSON_Duplicate(stamp, true));
-    if (!authorized(r, plan, &out))
-        return out;
     J *now = NULL;
     bool same = installed(id, &now) == 1 && removable(now) &&
                 IS(strval(game, "content_id"), strval(now, "content_id")) &&
@@ -177,7 +160,7 @@ static J *uninstall(Request *r, const char *id, J *game) {
         DROP(check);
         if (n == 0) {
             if (++absent >= 2) {
-                out = success("package/uninstall");
+                J *out = success("package/uninstall");
                 STR(out, "title", id);
                 BOOL(out, "verified", true);
                 return out;
@@ -233,7 +216,7 @@ J *package_api(Request *r) {
         return error_msg("busy", "请先结束前台游戏并等待存储任务完成");
     }
     Package pkg = {0};
-    J *out = remove ? uninstall(r, title, record) : install(r, title, &pkg);
+    J *out = remove ? uninstall(title, record) : install(title, &pkg);
     DROP(record);
     DROP(pkg.catalog);
     return out;

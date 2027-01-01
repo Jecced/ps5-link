@@ -9,6 +9,7 @@ typedef struct {
     uint64_t size, offset;
     mode_t mode, previous_mode;
     time_t updated;
+    struct stat parent;
 } Upload;
 static Upload transfer;
 
@@ -284,7 +285,7 @@ static J *path_change(Request *r, TreeItem *items, bool moving, bool tree) {
     bool folder = S_ISDIR(items->st.st_mode);
     int count = 1, dirs = 0;
     struct stat parent;
-    char path[512], parent_tag[65];
+    char path[512];
     if (moving) {
         size_t len = strlen(name);
         if (!*to || IS(name, to) || (folder && (*to != '/' || (!strncmp(name, to, len) && to[len] == '/'))) ||
@@ -294,7 +295,6 @@ static J *path_change(Request *r, TreeItem *items, bool moving, bool tree) {
             return error_msg("conflict", "目标已存在或无法确认，不覆盖");
         if (parent.st_dev != items->st.st_dev)
             return error_msg("conflict", "不支持跨卷移动，源对象未改动");
-        object_tag(&parent, parent_tag);
     }
     if (folder) {
         J *failure = collect_tree(items, &count, moving || tree ? MAX_TREE_ITEMS : 1);
@@ -315,40 +315,9 @@ static J *path_change(Request *r, TreeItem *items, bool moving, bool tree) {
     }
     if (idle && !game_idle())
         return error_msg("busy", "游戏主程序相关变更需要先退出游戏");
-    /* 删除在本次请求内完成清单核对和逐项操作，不申请票据。 */
     if (!moving)
         return delete_items(items, count, dirs, bytes, tree);
 
-    struct Sha_256 sum;
-    uint8_t raw[32];
-    sha_256_init(&sum, raw);
-    J *entries = ARR();
-    for (int i = 0; i < count; i++) {
-        TreeItem *it = items + i;
-        sha_256_write(&sum, it->name, strlen(it->name) + 1);
-        sha_256_write(&sum, it->tag, 64);
-        if (i)
-            ADD(entries, cJSON_CreateString(it->name + strlen(name) + 1));
-    }
-    sha_256_close(&sum);
-    char tag[65];
-    digest(raw, sizeof(raw), tag);
-    J *plan = success("file/move"), *out = NULL;
-    STR(plan, "name", name);
-    STR(plan, "kind", folder ? "dir" : "file");
-    STR(plan, "object", tag);
-    NUM(plan, "files", count - dirs);
-    NUM(plan, "directories", dirs);
-    NUM(plan, "bytes", bytes);
-    BOOL(plan, "requires_idle", idle);
-    PUT(plan, "entries", entries);
-    STR(plan, "destination", to);
-    STR(plan, "parent", parent_tag);
-    BOOL(plan, "overwrite", false);
-    if (!authorized(r, plan, &out))
-        return out;
-    if (idle && !game_idle())
-        return error_msg("busy", "游戏运行状态已变化，未执行");
     return move_item(items, to, &parent, count);
 }
 
@@ -412,16 +381,13 @@ static bool set_one(TreeItem *it, bool undo) {
     return !lstat(path, &now) && same_object(&it->st, &now) && (now.st_mode & 07777) == wanted;
 }
 
-static J *mode_batch(Request *r, TreeItem *items, bool tree, mode_t mode, mode_t files) {
+static J *mode_batch(TreeItem *items, bool tree, mode_t mode, mode_t files) {
     int count = 1, dirs = 0, changes = 0, new_exec = 0, public_write = 0;
     if (tree) {
         J *failure = collect_tree(items, &count, MAX_TREE_ITEMS);
         if (failure)
             return failure;
     }
-    struct Sha_256 sum;
-    uint8_t bytes[32];
-    sha_256_init(&sum, bytes);
     for (int i = 0; i < count; i++) {
         TreeItem *entry = items + i;
         mode_t old = entry->st.st_mode;
@@ -432,8 +398,6 @@ static J *mode_batch(Request *r, TreeItem *items, bool tree, mode_t mode, mode_t
             dirs++;
         entry->wanted = dir ? mode : files;
         object_tag(&entry->st, entry->tag);
-        sha_256_write(&sum, entry->name, strlen(entry->name) + 1);
-        sha_256_write(&sum, entry->tag, 64);
         if ((old & 0777) == entry->wanted)
             continue;
         if (game_program(entry->name) && !game_idle())
@@ -444,26 +408,7 @@ static J *mode_batch(Request *r, TreeItem *items, bool tree, mode_t mode, mode_t
         if (entry->wanted & ~old & 0002)
             public_write++;
     }
-    sha_256_close(&sum);
-    char tag[65];
-    digest(bytes, sizeof(bytes), tag);
-    J *plan = success(changes ? "file/chmod" : "unchanged"), *out = NULL;
-    perm_fields(plan, items->name, &items->st);
-    STR(plan, "object", tag);
-    mode_string(plan, "before", items->st.st_mode);
-    mode_string(plan, "after", mode);
-    if (tree)
-        mode_string(plan, "file_mode", files);
-    BOOL(plan, "recursive", tree);
-    NUM(plan, "directories", dirs);
-    NUM(plan, "files", count - dirs);
-    NUM(plan, "changes", changes);
-    NUM(plan, "adds_file_execute", new_exec);
-    NUM(plan, "adds_other_write", public_write);
-    if (!changes)
-        return plan;
-    if (!authorized(r, plan, &out))
-        return out;
+    J *out = NULL;
     /* 子项先改。若后续失败，按父目录优先的顺序恢复。 */
     for (int i = count - 1; i >= 0; i--) {
         TreeItem *it = items + i;
@@ -485,7 +430,7 @@ static J *mode_batch(Request *r, TreeItem *items, bool tree, mode_t mode, mode_t
             return out;
         }
     }
-    out = success("file/chmod");
+    out = success(changes ? "file/chmod" : "unchanged");
     STR(out, "name", items->name);
     STR(out, "kind", S_ISDIR(items->st.st_mode) ? "dir" : "file");
     mode_string(out, "before", items->st.st_mode);
@@ -497,6 +442,8 @@ static J *mode_batch(Request *r, TreeItem *items, bool tree, mode_t mode, mode_t
     NUM(out, "directories", dirs);
     NUM(out, "files", count - dirs);
     NUM(out, "changes", changes);
+    NUM(out, "adds_file_execute", new_exec);
+    NUM(out, "adds_other_write", public_write);
     return out;
 }
 static J *permissions(Request *r) {
@@ -522,7 +469,7 @@ static J *permissions(Request *r) {
     strcpy(items->name, name);
     items->st = st;
     mode_t mode = (mode_t)strtoul(raw, NULL, 8);
-    J *out = mode_batch(r, items, tree, mode, *file_mode ? (mode_t)strtoul(file_mode, NULL, 8) : mode);
+    J *out = mode_batch(items, tree, mode, *file_mode ? (mode_t)strtoul(file_mode, NULL, 8) : mode);
     free(items);
     return out;
 }
@@ -845,7 +792,15 @@ static J *begin(Request *r, const char *name, const char *path, bool ready) {
         return error_msg("input", "上传权限需要 0000 至 0777 的八进制字符串");
     mode_t previous_mode = 0;
     const char *previous = strval(r->body, "previous");
-    if (ITEM(r->body, "previous")) {
+    char automatic[65];
+    if (ITEM(r->body, "replace")) {
+        if (!TRUEVAL(ITEM(r->body, "replace")) || ITEM(r->body, "previous") || *name != '/')
+            return error_msg("input", "自动核对原件只适用于游戏文件");
+        if (!file_digest(path, automatic, NULL))
+            return error_msg("conflict", "无法读取替换原件，请核对路径和权限");
+        previous = automatic;
+    }
+    if (ITEM(r->body, "previous") || *previous) {
         char actual[65];
         if (*name != '/' || !is_hash(previous))
             return error_msg("input", "仅游戏数据可指定旧文件摘要");
@@ -857,20 +812,7 @@ static J *begin(Request *r, const char *name, const char *path, bool ready) {
         return error_msg("conflict", "同名文件已经存在，未覆盖");
     if (!space_for(ready ? ROOT : STATE, size))
         return error_msg("space", "工作区空间不足或无法核对剩余空间");
-    J *plan = success("file/begin"), *out = NULL;
-    STR(plan, "name", name);
     mode_t mode = *raw_mode ? (mode_t)strtoul(raw_mode, NULL, 8) : (*previous ? previous_mode : 0600);
-    mode_string(plan, "mode", mode);
-    if (*previous) {
-        STR(plan, "previous", previous);
-        mode_string(plan, "previous_mode", previous_mode);
-    }
-    if (game_program(name))
-        BOOL(plan, "requires_idle", true);
-    STR(plan, "sha256", hash);
-    NUM(plan, "bytes", (double)size);
-    if (!authorized(r, plan, &out))
-        return out;
     if (!make_directory(ROOT))
         return error_msg("io", "无法建立文件工作区");
     if (*transfer.token)
@@ -886,7 +828,7 @@ static J *begin(Request *r, const char *name, const char *path, bool ready) {
         memcpy(next.previous, previous, 65);
     memcpy(next.name, name, strlen(name) + 1);
     transfer = next;
-    out = success("file/begin");
+    J *out = success("file/begin");
     STR(out, "upload", next.token);
     NUM(out, "chunk", CHUNK);
     return out;
@@ -1037,6 +979,69 @@ static J *commit(void) {
     memset(&transfer, 0, sizeof(transfer));
     return out;
 }
+/* 权限只在单次请求内临时调整，不跨上传分段等待。只操作本游戏内的直接父目录。 */
+static J *upload_request(Request *r, bool finish, bool ready) {
+    const char *name = finish ? transfer.name : strval(r->body, "name");
+    char path[512];
+    TreeItem parent = {0};
+    J *result = NULL;
+    bool started = false;
+    if (!finish && *transfer.token && !expired())
+        return error_msg("busy", "已有文件正在上传");
+    if (finish && transfer.offset != transfer.size)
+        return error_msg("conflict", "尚未上传完整文件");
+    if (*name == '/') {
+        const char *leaf = strrchr(name, '/');
+        if (strlen(name) >= 510 || !path_part(leaf + 1) || leaf == name)
+            goto invalid;
+        memcpy(parent.name, name, (size_t)(leaf - name));
+        if (!game_path(path, parent.name, true) || lstat(path, &parent.st) || !S_ISDIR(parent.st.st_mode))
+            goto invalid;
+        if (finish && !same_object(&parent.st, &transfer.parent)) {
+            close_upload();
+            return error_msg("conflict", "上传期间父目录已替换，未写入");
+        }
+        mode_t add = finish ? 0300 : 0100;
+        mode_t old = parent.st.st_mode & 07777;
+        if ((old & add) != add && !(old & 07000) && parent.st.st_uid == geteuid()) {
+            object_tag(&parent.st, parent.tag);
+            parent.wanted = old | add;
+            if (!set_one(&parent, false)) {
+                result = error_msg("io", "无法临时设置游戏目录的属主权限");
+                goto done;
+            }
+        }
+    }
+    if (finish)
+        result = commit();
+    else if (path_for(path, name)) {
+        result = begin(r, name, path, ready);
+        started = TRUEVAL(ITEM(result, "ok"));
+        if (started)
+            transfer.parent = parent.st;
+    } else
+        goto invalid;
+    goto done;
+invalid:
+    result = error_msg("input", "游戏目录或文件路径无效，未写入");
+done:
+    if (parent.changed) {
+        bool restored = set_one(&parent, true);
+        if (!restored) {
+            J *failure = unconfirmed("父目录权限恢复未核实，请核对目录及文件状态");
+            if (*strval(result, "backup"))
+                STR(failure, "backup", strval(result, "backup"));
+            DROP(result);
+            result = failure;
+        }
+        BOOL(result, "parent_restored", restored);
+        STR(result, "parent_path", parent.name);
+        mode_string(result, "parent_mode", parent.st.st_mode);
+    }
+    if ((finish || started) && *transfer.token && !TRUEVAL(ITEM(result, "ok")))
+        close_upload();
+    return result;
+}
 J *file_api(Request *r) {
     int state = directory_state(ROOT);
     if (state < 0)
@@ -1059,6 +1064,8 @@ J *file_api(Request *r) {
         PUT(out, "files", ARR());
         return out;
     }
+    if (IS(r->path, API "file/begin"))
+        return upload_request(r, false, state == 1);
     if (IS(r->path, API "file/part") || IS(r->path, API "file/commit") || IS(r->path, API "file/cancel")) {
         if (!*transfer.token || r->peer != transfer.peer || !IS(transfer.token, strval(r->body, "upload")))
             return error_msg("conflict", "没有匹配的上传任务");
@@ -1069,7 +1076,7 @@ J *file_api(Request *r) {
         if (IS(r->path, API "file/part"))
             return put_chunk(r);
         if (IS(r->path, API "file/commit"))
-            return commit();
+            return upload_request(r, true, state == 1);
         close_upload();
         return success("file/cancel");
     }
@@ -1085,7 +1092,5 @@ J *file_api(Request *r) {
         return get_chunk(r, path, false, ITEM(r->body, "tag") ? strval(r->body, "tag") : NULL);
     if (IS(r->path, API "file/tail"))
         return get_chunk(r, path, true, NULL);
-    if (IS(r->path, API "file/begin"))
-        return begin(r, name, path, state == 1);
     return error_msg("route", "未知文件操作");
 }

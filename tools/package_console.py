@@ -11,7 +11,7 @@ import zipfile
 
 from native_deps import ROOT, materialize, sha
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 BUILD = ROOT / "target/ps5-link"
 OUT = ROOT / "dist" / ("v" + VERSION)
 SKILL = ("SKILL.md", "agents/openai.yaml", "scripts/ps5_link.py")
@@ -27,7 +27,7 @@ SOURCES = NATIVE + (
     "apps/.clang-format", "tools/package_console.py", "tests/integration.py",
     "tests/fixture.py", "tests/test_changes.py", "tests/test_art_conversion.py", "tests/test_skill.py", "tests/test_package.py",
 )
-DOCS = ("README.md", "docs/design.md", "docs/verification-v0.2.0.md", "docs/verification-v0.3.0.md", "docs/verification-v0.3.1.md", "docs/verification-v0.3.2.md", "docs/verification-v0.3.3.md", "docs/verification-v0.3.4.md", "docs/verification-v0.3.5.md", "docs/verification-v0.3.6.md", "docs/verification-v0.4.0.md", "docs/verification-v0.4.1.md", "CONTRIBUTING.md")
+DOCS = ("README.md", "docs/design.md", "docs/verification-v0.2.0.md", "docs/verification-v0.3.0.md", "docs/verification-v0.3.1.md", "docs/verification-v0.3.2.md", "docs/verification-v0.3.3.md", "docs/verification-v0.3.4.md", "docs/verification-v0.3.5.md", "docs/verification-v0.3.6.md", "docs/verification-v0.4.0.md", "docs/verification-v0.4.1.md", "docs/verification-v0.5.0.md", "CONTRIBUTING.md")
 STAMP = BUILD / "build.json"
 
 

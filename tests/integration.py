@@ -34,10 +34,11 @@ class FullFlow(unittest.TestCase):
         self.assertNotIn("ticket", reply)
         return reply
 
-    def apply(self, *args, result=0):
-        preview = self.call(*args)
-        self.assertEqual(preview["action"], "preview")
-        return self.call(*args, "--apply", preview["confirm"], code=result)
+    def execute(self, *args, result=0):
+        reply = self.call(*args,code=result)
+        self.assertNotIn("confirm", reply)
+        self.assertNotEqual(reply.get("action"), "preview")
+        return reply
 
     def rejected(self, route, body, code):
         with self.assertRaises(Failure) as raised:
@@ -69,9 +70,8 @@ class FullFlow(unittest.TestCase):
                                          "games": 1, "saves": 1, "startup_entries": 3})
         self.assertNotIn(TITLE, json.dumps(check))
         self.assertNotIn("web-file-mgr", json.dumps(check))
-        self.assertEqual(self.call("save", "backup", TITLE)["action"], "preview")
-        empty = {"name": "unpublished.txt", "bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()}
-        self.assertEqual(self.client.call("file/begin", empty)["action"], "preview")
+        self.rejected("save/backup", {"title":TITLE,"preview":True}, "input")
+        self.rejected("file/begin", {"name":"unpublished.txt","bytes":0,"sha256":"0"*64,"ticket":"old"}, "input")
         self.assertEqual(snapshot(), before)
         for folder in ("files", "saves"):
             path = f.state / folder
@@ -83,16 +83,16 @@ class FullFlow(unittest.TestCase):
                 path.unlink()
 
     def test_01_health_and_game(self):
-        self.assertEqual(self.call("health")["version"], "0.4.1")
+        self.assertEqual(self.call("health")["version"], "0.5.0")
         services = self.call("services")
         self.assertTrue(services["payload_manager"] and services["game_library"])
         self.assertEqual([x["title"] for x in self.call("game", "list")["games"]], [TITLE])
         self.assertFalse(self.call("game", "status")["running"])
         self.rejected("game/launch", {"title": "BAD"}, "input")
         self.rejected("game/launch", {"title": NEW}, "not_installed")
-        self.call("game", "launch", TITLE, "--apply", "0"*64, code=4)
+        self.rejected("game/launch",{"title":TITLE,"confirm":"0"*64},"input")
         self.assertFalse(self.call("game", "status")["running"])
-        running = self.apply("game", "launch", TITLE)
+        running = self.execute("game", "launch", TITLE)
         self.assertEqual(running["title"], TITLE)
         self.assertTrue(running["verified"])
         matched = self.call("game", "status", "--title", TITLE)
@@ -106,7 +106,7 @@ class FullFlow(unittest.TestCase):
         self.rejected("game/launch", {"title": NEW}, "conflict")
         self.rejected("save/backup", {"title": TITLE}, "busy")
         self.assertEqual(self.call("game", "launch", TITLE)["action"], "unchanged")
-        result = self.apply("game", "close", TITLE, "--session", str(running["session"]))
+        result = self.execute("game", "close", TITLE, "--session", str(running["session"]))
         self.assertEqual(result["closed"], TITLE)
         self.assertFalse(self.call("game", "status")["running"])
         stopped = self.call("game", "status", "--title", TITLE)
@@ -118,7 +118,7 @@ class FullFlow(unittest.TestCase):
         idle=self.call("screen","status")
         self.assertTrue(idle["home_screen"])
         self.assertFalse(idle["running"])
-        session=self.apply("game","launch",TITLE)["session"]
+        session=self.execute("game","launch",TITLE)["session"]
         try:
             game=self.call("screen","status")
             self.assertEqual((game["screen"],game["game_name"],game["game_focused"]),("game","测试样例",True))
@@ -135,7 +135,7 @@ class FullFlow(unittest.TestCase):
                 self.assertNotIn(TITLE,json.dumps(check))
         finally:
             path.unlink(missing_ok=True)
-            self.apply("game","close",TITLE,"--session",str(session))
+            self.execute("game","close",TITLE,"--session",str(session))
 
     def test_02_package_lifecycle(self):
         f = self.fixture
@@ -143,20 +143,20 @@ class FullFlow(unittest.TestCase):
         file.write_bytes(GAME)
         args = ["game", "install", NEW, "--wait", "3"]
         self.assertEqual(self.call(*args, code=5)["code"], "mismatch")
-        self.apply("file", "put", NEW + ".pkg", file)
+        self.execute("file", "put", NEW + ".pkg", file)
         f.storage_busy = True
         busy = self.call("game", "job")
         self.assertTrue(busy["active"])
         self.assertEqual(busy["progress"], 37.25)
         self.call(*args, code=4)
         f.storage_busy = False
-        installed = self.apply(*args)
+        installed = self.execute(*args)
         self.assertTrue(installed["verified"])
         self.assertEqual(self.call(*args)["action"], "unchanged")
         f.games[-1]["mounted"] = True
         self.rejected("package/uninstall", {"title": NEW}, "protected")
         f.games[-1]["mounted"] = False
-        self.assertTrue(self.apply("game", "uninstall", NEW)["verified"])
+        self.assertTrue(self.execute("game", "uninstall", NEW)["verified"])
         self.assertTrue((f.state / "files" / (NEW + ".pkg")).exists())
         self.assertEqual(self.call("game", "uninstall", NEW)["action"], "unchanged")
         self.assertEqual(len(f.games), 1)
@@ -169,18 +169,18 @@ class FullFlow(unittest.TestCase):
         self.rejected("payload/move", {"module":"system","before":"web-file-mgr"}, "input")
         for app in ("pslinkclock", "pslinkspace"):
             for action in ("install", "launch", "enable"):
-                self.assertTrue(self.apply("payload", action, app)["verified"])
+                self.assertTrue(self.execute("payload", action, app)["verified"])
             self.rejected("payload/uninstall", {"module":app}, "protected")
-        order = self.apply("payload","move","pslinkspace","--before","pslinkclock")
+        order = self.execute("payload","move","pslinkspace","--before","pslinkclock")
         self.assertEqual(order["order"][-2:], ["local/pslinkspace","local/pslinkclock"])
         for app in ("pslinkclock", "pslinkspace"):
-            self.assertTrue(self.apply("payload", "disable", app)["verified"])
+            self.assertTrue(self.execute("payload", "disable", app)["verified"])
             extra = self.fixture.modules / app / "user-file"
             extra.write_bytes(b"untouched")
             self.rejected("payload/uninstall", {"module":app}, "protected")
             self.assertEqual(extra.read_bytes(),b"untouched")
             extra.unlink()
-            self.assertTrue(self.apply("payload", "uninstall", app)["verified"])
+            self.assertTrue(self.execute("payload", "uninstall", app)["verified"])
         self.assertEqual(self.fixture.order, BASE_ORDER)
         self.assertEqual(self.fixture.slots, {})
 
@@ -191,23 +191,20 @@ class FullFlow(unittest.TestCase):
         try:
             self.rejected("payload/move", {"module": "pslink", "before": "web-file-mgr"}, "protected")
             args = ("payload", "move", "hearbridge", "--before", "pslink")
-            preview = self.call(*args)
-            f.order = old.replace("!200", "!100")
-            self.call(*args, "--apply", preview["confirm"], code=4)
-            self.assertEqual(f.order, old.replace("!200", "!100"))
-            f.order = old
+            self.rejected("payload/move",{"module":"hearbridge","before":"pslink","ticket":"old"},"input")
+            self.assertEqual(f.order,old)
             f.reject_order = True
-            failed = self.apply(*args, result=7)
+            failed = self.execute(*args, result=7)
             self.assertEqual(failed["code"], "uncertain")
             snapshot = f.state / "orders" / (failed["backup"] + ".json")
             self.assertEqual(json.loads(snapshot.read_text(encoding="utf-8"))["before"], old.split(","))
             self.assertEqual(f.order, old)
             f.reject_order = False
-            result = self.apply(*args)
+            result = self.execute(*args)
             self.assertFalse(result["enabled"])
             self.assertEqual(result["order"][:3], old.split(",")[:3])
             self.assertEqual(result["order"][3:], ["local/hearbridge", "local/pslink"])
-            self.assertEqual(self.apply("payload", "move", "pslink", "--before", "hearbridge")["order"],
+            self.assertEqual(self.execute("payload", "move", "pslink", "--before", "hearbridge")["order"],
                              old.split(","))
         finally:
             f.order, f.enabled, f.reject_order = BASE_ORDER, True, False
@@ -232,28 +229,25 @@ class FullFlow(unittest.TestCase):
         profile = self.call("save", "list")["saves"][0]["profile"]
         self.assertEqual(len(profile), 12)
         self.assertNotEqual(profile, f.save.parents[1].name)
-        backup = self.apply("save", "backup", TITLE, "--profile", profile)["manifest"]
+        backup = self.execute("save", "backup", TITLE, "--profile", profile)["manifest"]
         key = backup["snapshot"]
         self.assertTrue(self.call("save", "verify", key)["verified"])
         self.assertEqual(self.call("save", "restore", key)["action"], "unchanged")
         live.write_bytes(b"different length")
         self.rejected("save/restore", {"snapshot": key}, "layout")
         live.write_bytes(UPDATED)
-        pre = self.call("save", "restore", key)
-        live.write_bytes(b"x" * len(INITIAL))
-        self.call("save", "restore", key, "--apply", pre["confirm"], code=4)
-        self.assertEqual(live.read_bytes(), b"x" * len(INITIAL))
-        live.write_bytes(UPDATED)
+        self.rejected("save/restore",{"snapshot":key,"preview":True},"input")
+        self.assertEqual(live.read_bytes(),UPDATED)
         fail = f.state / "simulate-failure"
         fail.touch()
         try:
-            error = self.apply("save", "restore", key, result=6)
+            error = self.execute("save", "restore", key, result=6)
             self.assertEqual(error["code"], "rolled_back")
             self.assertEqual(live.read_bytes(), UPDATED)
         finally:
             fail.unlink()
         self.assertFalse(self.call("save", "pending")["pending"])
-        restored = self.apply("save", "restore", key)
+        restored = self.execute("save", "restore", key)
         self.assertEqual(live.read_bytes(), INITIAL)
         self.assertEqual(restored["sha256"], backup["sha256"])
         prior = restored["safety_snapshot"]
@@ -267,7 +261,7 @@ class FullFlow(unittest.TestCase):
     def test_05_save_recovery(self):
         f = self.fixture
         live = f.save / "sdimg_main"
-        key = self.apply("save", "backup", TITLE)["manifest"]["snapshot"]
+        key = self.execute("save", "backup", TITLE)["manifest"]["snapshot"]
         journal = f.state / "saves" / "pending.json"
         journal.write_bytes((f.state / "saves" / (key+".json")).read_bytes())
         live.write_bytes(UPDATED)
@@ -278,7 +272,7 @@ class FullFlow(unittest.TestCase):
         self.rejected("payload/launch", {"module": "pslinkclock"}, "conflict")
         self.rejected("save/backup", {"title": TITLE}, "conflict")
         self.rejected("save/restore", {"snapshot": key}, "conflict")
-        self.assertTrue(self.apply("save", "recover", key)["verified"])
+        self.assertTrue(self.execute("save", "recover", key)["verified"])
         self.assertFalse(journal.exists())
         self.assertEqual(live.read_bytes(), INITIAL)
 
@@ -286,7 +280,7 @@ class FullFlow(unittest.TestCase):
         f = self.fixture
         live = f.save / "sdimg_main"
         before = live.read_bytes()
-        manifest = self.apply("save", "backup", TITLE)["manifest"]
+        manifest = self.execute("save", "backup", TITLE)["manifest"]
         key = manifest["snapshot"]
         journal = f.state / "saves" / "pending.json"
         try:
@@ -315,7 +309,7 @@ class FullFlow(unittest.TestCase):
     def test_05d_metadata_binding(self):
         f = self.fixture
         live = f.save / "sdimg_main"
-        manifest = self.apply("save", "backup", TITLE)["manifest"]
+        manifest = self.execute("save", "backup", TITLE)["manifest"]
         key = manifest["snapshot"]
         self.assertEqual(manifest["format"], 2)
         self.assertEqual(len(manifest["manifest_sha256"]), 64)
@@ -344,7 +338,7 @@ class FullFlow(unittest.TestCase):
         self.assertEqual(len(profiles), 2)
         self.rejected("save/backup", {"title": TITLE}, "conflict")
         tag = hashlib.sha256(b"11223344").hexdigest()[:12]
-        result = self.apply("save", "backup", TITLE, "--profile", tag)
+        result = self.execute("save", "backup", TITLE, "--profile", tag)
         self.assertEqual(result["manifest"]["profile"], tag)
         self.assertEqual(live.read_bytes(), INITIAL)
 
@@ -354,7 +348,7 @@ class FullFlow(unittest.TestCase):
             src = f.base / name
             dst = f.base / ("copy-" + name)
             src.write_bytes(data)
-            self.assertTrue(self.apply("file","put",name,src)["verified"])
+            self.assertTrue(self.execute("file","put",name,src)["verified"])
             self.assertTrue(self.call("file","verify",name,src)["verified"])
             self.assertTrue(self.call("file","get",name,dst)["verified"])
             self.assertEqual(dst.read_bytes(),data)
@@ -371,7 +365,7 @@ class FullFlow(unittest.TestCase):
         log.write_bytes(b"a" * 300000 + "\r\n开始\r\n第二行\n".encode())
         (root / "empty.log").touch()
         self.call("game", "logs", code=2)
-        running = self.apply("game", "launch", TITLE)
+        running = self.execute("game", "launch", TITLE)
         try:
             files = self.call("game", "logs")["files"]
             self.assertEqual({f["name"] for f in files}, {"start.log", "empty.log"})
@@ -386,7 +380,7 @@ class FullFlow(unittest.TestCase):
             self.call("file", "tail", read["name"], "--lines", "0", code=2)
             self.assertEqual(self.call("game", "status")["session"], running["session"])
         finally:
-            self.apply("game", "close", TITLE, "--session", str(running["session"]))
+            self.execute("game", "close", TITLE, "--session", str(running["session"]))
 
     def test_06b_external_data(self):
         base = self.fixture.base
@@ -395,7 +389,7 @@ class FullFlow(unittest.TestCase):
         (root / "data/options").mkdir(parents=True)
         src = base / "sample.txt"
         src.write_bytes(b"alpha")
-        first = self.apply("file", "put", path + "/settings.ini", src)
+        first = self.execute("file", "put", path + "/settings.ini", src)
         listing = self.call("game", "data", "--title", NEW)["roots"][0]
         self.assertEqual(listing["directories"], ["data"])
         self.assertEqual(listing["directory_status"]["data"], {"listed": True, "files": 0, "directories": 1,
@@ -404,11 +398,11 @@ class FullFlow(unittest.TestCase):
         self.call("file", "put", first["name"], src, code=4)
         src.write_bytes(b"beta")
         self.call("file", "put", first["name"], src, "--replace", "f"*64, code=4)
-        replaced = self.apply("file", "put", first["name"], src, "--replace", first["sha256"])
+        replaced = self.execute("file", "put", first["name"], src, "--replace", first["sha256"])
         self.assertEqual((root/"settings.ini").read_bytes(), b"beta")
         self.assertEqual(self.call("file", "info", replaced["backup"])["sha256"], first["sha256"])
         name = path + "/data/options/样本.dat"
-        self.apply("file", "put", name, src)
+        self.execute("file", "put", name, src)
         self.call("file", "verify", name, src)
         self.call("file", "get", name, base/"copy.dat")
         self.assertEqual((base/"copy.dat").read_bytes(), b"beta")
@@ -437,8 +431,7 @@ class FullFlow(unittest.TestCase):
         target.write_bytes(b"old")
         body = {"name": path, "bytes": 0, "sha256": hashlib.sha256(b"").hexdigest(),
                 "previous": hashlib.sha256(b"old").hexdigest()}
-        plan = self.client.change("file/begin", body, None)
-        upload = self.client.change("file/begin", body, plan["confirm"])["upload"]
+        upload = self.client.call("file/begin",body)["upload"]
         target.write_bytes(b"changed")
         self.rejected("file/commit", {"upload": upload}, "conflict")
         self.assertEqual(target.read_bytes(), b"changed")
@@ -453,21 +446,18 @@ class FullFlow(unittest.TestCase):
         target.chmod(0o600)
         name = path + "/mode.ini"
         self.assertEqual(self.call("file", "stat", name)["mode"], "0600")
-        preview = self.call("file", "chmod", path, "755")
-        self.assertEqual(preview["plan"]["before"], "0700")
-        self.assertEqual(preview["plan"]["after"], "0755")
-        self.assertFalse(preview["plan"]["recursive"])
-        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
-        result = self.call("file", "chmod", path, "0755", "--apply", preview["confirm"])
+        result = self.call("file","chmod",path,"755")
+        self.assertEqual(result["before"],"0700")
+        self.assertFalse(result["recursive"])
         self.assertTrue(result["verified"])
         self.assertEqual(result["mode"], "0755")
         self.assertEqual(self.call("file", "stat", name)["mode"], "0600")
         self.assertEqual(self.call("file", "chmod", path, "0755")["action"], "unchanged")
-        self.assertTrue(self.apply("file", "chmod", name, "0644")["verified"])
+        self.assertTrue(self.execute("file", "chmod", name, "0644")["verified"])
         self.assertEqual(target.stat().st_mode & 0o777, 0o644)
         self.assertEqual(target.read_bytes(), b"fixture\n")
-        self.assertEqual(self.apply("file", "chmod", name, "0600")["mode"], "0600")
-        self.assertEqual(self.apply("file", "chmod", path, "0700")["mode"], "0700")
+        self.assertEqual(self.execute("file", "chmod", name, "0600")["mode"], "0600")
+        self.assertEqual(self.execute("file", "chmod", path, "0700")["mode"], "0700")
 
     def test_06f_permissions_reject(self):
         path = f"/data/games/{TITLE}/data"
@@ -484,11 +474,10 @@ class FullFlow(unittest.TestCase):
         for denied in (path + "/link.txt", path.rsplit("/", 2)[0], path + "/../data", "/user", "/data/ps5-link"):
             self.rejected("file/chmod", {"name": denied, "mode": "0700"}, "input")
         args = ["file", "chmod", name, "0644"]
-        preview = self.call(*args)
         target.rename(folder / "old.txt")
         target.write_bytes(b"demo")
         target.chmod(0o600)
-        self.call(*args, "--apply", preview["confirm"], code=4)
+        self.rejected("file/chmod",{"name":name,"mode":"0644","preview":True},"input")
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
         os.link(target, folder / "other.txt")
         self.rejected("file/chmod", {"name": name, "mode": "0644"}, "input")
@@ -501,7 +490,7 @@ class FullFlow(unittest.TestCase):
         src = self.fixture.base / "arbitrary.sample"
         src.write_bytes(b"data")
         for leaf in ("new folder/无后缀", "new folder/.hidden", "new folder/any.custom", "sample%1.bin"):
-            self.assertTrue(self.apply("file", "put", path+"/"+leaf, src)["verified"])
+            self.assertTrue(self.execute("file", "put", path+"/"+leaf, src)["verified"])
             self.assertEqual((root/leaf).read_bytes(), b"data")
         self.assertEqual(len(self.call("file","list",path+"/new folder")["files"]), 3)
 
@@ -516,25 +505,23 @@ class FullFlow(unittest.TestCase):
         src.write_bytes(b"simulated update")
         self.call("file","put",path,src,code=4)
         args = ("file","put",path,src,"--replace",original)
-        result = self.apply(*args)
+        result = self.execute(*args)
         self.assertTrue(result["verified"])
         self.assertEqual(target.read_bytes(),src.read_bytes())
         self.assertEqual(target.stat().st_mode & 0o777,0o755)
         bak = self.fixture.base / "old.sample"
         self.call("file","get",result["backup"],bak)
-        self.assertEqual(self.apply("file","put",path,bak,"--replace",result["sha256"])["sha256"],original)
+        self.assertEqual(self.execute("file","put",path,bak,"--replace",result["sha256"])["sha256"],original)
         raw = {"name":path,"previous":original,"bytes":src.stat().st_size,"sha256":result["sha256"]}
-        preview = self.client.change("file/begin",raw,None)
-        self.assertTrue(preview["plan"]["requires_idle"])
-        upload = self.client.change("file/begin",raw,preview["confirm"])["upload"]
+        upload = self.client.call("file/begin", raw)["upload"]
         self.client.call("file/part",{"upload":upload,"offset":0,"data":src.read_bytes().hex()})
-        running = self.apply("game","launch",TITLE)
+        running = self.execute("game","launch",TITLE)
         try:
             self.rejected("file/commit", {"upload":upload}, "busy")
             self.assertEqual(self.call(*args,code=4)["code"],"busy")
             self.assertEqual(self.call("file","info",path)["sha256"],original)
         finally:
-            self.apply("game","close",TITLE,"--session",str(running["session"]))
+            self.execute("game","close",TITLE,"--session",str(running["session"]))
 
     def test_06i_recursive_permissions(self):
         path = f"/data/homebrew/{TITLE}/permission sample"
@@ -548,28 +535,19 @@ class FullFlow(unittest.TestCase):
         for folder in (top, sub):
             folder.chmod(0o700)
         args = ["file", "chmod", path, "755", "-R", "--file-mode", "644"]
-        preview = self.call(*args)
-        plan = preview["plan"]
-        self.assertTrue(plan["recursive"])
-        self.assertEqual((plan["directories"],plan["files"],plan["changes"]), (2,3,5))
-        self.assertEqual(plan["adds_file_execute"], 0)
-        self.assertEqual(top.stat().st_mode & 0o777, 0o700)
-        extra = sub / "late"
-        extra.touch()
-        self.call(*args, "--apply", preview["confirm"], code=4)
-        extra.unlink()
         self.assertTrue(all((file.stat().st_mode & 0o777)==0o600 for file in entries))
-        result = self.apply(*args)
+        result = self.execute(*args)
         self.assertTrue(result["verified"] and result["recursive"])
-        self.assertEqual(result["changes"],5)
+        self.assertEqual((result["directories"],result["files"],result["changes"]),(2,3,5))
+        self.assertEqual(result["adds_file_execute"],0)
         self.assertEqual(self.call(*args)["action"],"unchanged")
         self.assertTrue(all((d.stat().st_mode & 0o777)==0o755 for d in (top,sub)))
         self.assertTrue(all((file.stat().st_mode & 0o777)==0o644 for file in entries))
         uniform = ["file","chmod",path,"0755","--recursive"]
-        self.assertEqual(self.call(*uniform)["plan"]["adds_file_execute"], 3)
-        self.assertEqual(self.apply(*uniform)["changes"],3)
+        changed = self.call(*uniform)
+        self.assertEqual((changed["adds_file_execute"],changed["changes"]),(3,3))
         self.assertTrue(all((file.stat().st_mode & 0o777)==0o755 for file in entries))
-        self.apply("file","chmod",path,"700","-R","--file-mode","600")
+        self.execute("file","chmod",path,"700","-R","--file-mode","600")
         self.assertTrue(all((file.stat().st_mode & 0o777)==0o600 for file in entries))
 
     def test_06j_recursive_boundaries(self):
@@ -600,25 +578,23 @@ class FullFlow(unittest.TestCase):
         name = "transfer034.txt"
         src = self.fixture.base / name
         src.write_bytes(b"move test")
-        self.apply("file", "put", name, src)
+        self.execute("file", "put", name, src)
         path = f"/data/games/{TITLE}/move-test"
         folder = self.fixture.base / path[1:]
         folder.mkdir(parents=True)
         dest = path + "/临时文件"
         args = ["file", "move", name, dest]
-        preview = self.call(*args)
-        self.assertFalse(preview["plan"]["overwrite"])
         self.assertFalse((folder/"临时文件").exists())
         self.call("file","verify",name,src)
         (folder/"临时文件").write_bytes(b"other")
-        self.call(*args, "--apply", preview["confirm"], code=4)
+        self.call(*args,code=4)
         self.assertEqual((folder/"临时文件").read_bytes(), b"other")
         (folder/"临时文件").unlink()
-        self.assertTrue(self.apply(*args)["verified"])
+        self.assertTrue(self.execute(*args)["verified"])
         self.assertFalse((self.fixture.state/"files"/name).exists())
         self.call("file","verify",dest,src)
-        self.apply("file","move",dest,path+"/renamed")
-        self.apply("file","move",path+"/renamed",name)
+        self.execute("file","move",dest,path+"/renamed")
+        self.execute("file","move",path+"/renamed",name)
         self.call("file","verify",name,src)
         delete = ["file","delete",name]
         result = self.call(*delete)
@@ -642,7 +618,7 @@ class FullFlow(unittest.TestCase):
         self.call("file","move",path,path+"/a/x",code=2)
         self.call("file","move",path,"workspace",code=2)
         new = path + "-moved"
-        reply = self.apply("file","move",path,new)
+        reply = self.execute("file","move",path,new)
         self.assertEqual(reply["moved"],4)
         self.assertFalse(folder.exists())
         target = self.fixture.base / new[1:]
@@ -686,12 +662,12 @@ class FullFlow(unittest.TestCase):
         base.mkdir(parents=True)
         (base/"eboot.bin").write_bytes(b"mock")
         (base/"other").write_bytes(b"mock2")
-        running = self.apply("game","launch",TITLE)
+        running = self.execute("game","launch",TITLE)
         try:
             self.rejected("file/delete",{"path":path,"recursive":True},"busy")
             self.rejected("file/move",{"name":path+"/eboot.bin","destination":path+"/x"},"busy")
         finally:
-            self.apply("game","close",TITLE,"--session",str(running["session"]))
+            self.execute("game","close",TITLE,"--session",str(running["session"]))
         name = path+"/other"
         for body in ({"name":name,"recursive":False}, {"name":name,"ticket":"a"*32},
                      {"path":name,"ticket":"b"*32}, {"path":name,"preview":True},
@@ -702,8 +678,6 @@ class FullFlow(unittest.TestCase):
 
     def test_07_file_conflict(self):
         raw = {"name":"protected.txt","bytes":3,"sha256":hashlib.sha256(b"abc").hexdigest()}
-        plan = self.client.call("file/begin", raw)
-        raw["ticket"] = plan["ticket"]
         upload = self.client.call("file/begin",raw)["upload"]
         self.client.call("file/part",{"upload":upload,"offset":0,"data":"616263"})
         dest = self.fixture.state/"files"/"protected.txt"
@@ -711,19 +685,18 @@ class FullFlow(unittest.TestCase):
         self.rejected("file/commit",{"upload":upload},"io")
         self.assertEqual(dest.read_text(encoding="utf-8"),"changed")
         dest.unlink()
-        self.rejected("file/begin",raw,"stale")
+        self.rejected("file/commit",{"upload":upload},"conflict")
 
     def test_07a_exclusive_copy(self):
         path = self.fixture.base / "no-link.bin"
         path.write_bytes(b"copy-test" * 45000)
-        result = self.apply("file", "put", path.name, path)
+        result = self.execute("file", "put", path.name, path)
         self.assertEqual(result["publish"], "exclusive_copy")
         self.assertEqual((self.fixture.state / "files" / path.name).read_bytes(), path.read_bytes())
 
     def test_07b_incomplete_file(self):
         raw = {"name": "partial.bin", "bytes": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}
-        result = self.client.change("file/begin", raw, None)
-        upload = self.client.change("file/begin", raw, result["confirm"])["upload"]
+        upload = self.client.call("file/begin", raw)["upload"]
         self.rejected("file/part", {"upload": upload, "offset": 1, "data": "ab"}, "conflict")
         self.rejected("file/commit", {"upload": upload}, "conflict")
         self.client.call("file/cancel", {"upload": upload})
@@ -732,8 +705,7 @@ class FullFlow(unittest.TestCase):
 
     def test_07c_hash_changed(self):
         raw = {"name": "wrong.bin", "bytes": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}
-        result = self.client.change("file/begin", raw, None)
-        upload = self.client.change("file/begin", raw, result["confirm"])["upload"]
+        upload = self.client.call("file/begin", raw)["upload"]
         self.client.call("file/part", {"upload": upload, "offset": 0, "data": "616264"})
         self.rejected("file/commit", {"upload": upload}, "mismatch")
         self.assertFalse((self.fixture.state / "files/wrong.bin").exists())
@@ -744,13 +716,13 @@ class FullFlow(unittest.TestCase):
         marker = f.state / "simulate-low-space"
         live = f.save / "sdimg_main"
         before = live.read_bytes()
-        manifest = self.apply("save", "backup", TITLE)["manifest"]
+        manifest = self.execute("save", "backup", TITLE)["manifest"]
         live.write_bytes(UPDATED)
         marker.touch()
         try:
             self.rejected("file/begin", {"name": "space.bin", "bytes": 4, "sha256": "f" * 64}, "space")
             self.rejected("package/install", {"title": NEW}, "space")
-            self.assertEqual(self.apply("save", "restore", manifest["snapshot"], result=4)["code"], "conflict")
+            self.assertEqual(self.execute("save", "restore", manifest["snapshot"], result=4)["code"], "conflict")
             self.assertEqual(live.read_bytes(), UPDATED)
             self.assertFalse((f.state / "saves/pending.json").exists())
             self.assertFalse((f.state / "files/space.bin").exists())
@@ -761,19 +733,15 @@ class FullFlow(unittest.TestCase):
     def test_07e_upload_modes(self):
         src = self.fixture.base / "mode-upload.sample"
         src.write_bytes(b"sample" * 48000)
-        default = self.apply("file","put","mode-default.bin",src)
+        default = self.execute("file","put","mode-default.bin",src)
         self.assertEqual(default["mode"], "0600")
         args = ["file","put","mode-workspace.bin",src,"--mode","755"]
-        p = self.call(*args)
-        self.assertEqual(p["plan"]["mode"], "0755")
-        self.assertFalse((self.fixture.state/"files/mode-workspace.bin").exists())
-        self.call(*args[:-1],"644","--apply",p["confirm"],code=4)
-        written = self.call(*args,"--apply",p["confirm"])
+        written = self.call(*args)
         self.assertEqual(written["mode"], "0755")
         self.assertEqual(self.call("file","stat",args[2])["mode"],"0755")
         self.assertEqual((self.fixture.state/"files"/args[2]).read_bytes(),src.read_bytes())
         src.write_bytes(b"")
-        self.assertEqual(self.apply("file","put","mode-empty",src,"--mode","0000")["mode"],"0000")
+        self.assertEqual(self.execute("file","put","mode-empty",src,"--mode","0000")["mode"],"0000")
         self.assertEqual(self.call("file","stat","mode-empty")["mode"],"0000")
 
     def test_07f_replace_modes(self):
@@ -782,20 +750,17 @@ class FullFlow(unittest.TestCase):
         dest.parent.mkdir(parents=True,exist_ok=True)
         src=self.fixture.base/"mode-source.ini"
         src.write_bytes(b"first")
-        initial=self.apply("file","put",path,src,"--mode","0644")
+        initial=self.execute("file","put",path,src,"--mode","0644")
         self.assertEqual(dest.stat().st_mode & 0o777,0o644)
         src.write_bytes(b"next")
-        inherited=self.apply("file","put",path,src,"--replace",initial["sha256"])
+        inherited=self.execute("file","put",path,src,"--replace",initial["sha256"])
         self.assertEqual(inherited["mode"],"0644")
         self.assertEqual(dest.stat().st_mode & 0o777,0o644)
         src.write_bytes(b"final")
         args=["file","put",path,src,"--replace",inherited["sha256"],"--mode","0400"]
-        p=self.call(*args)
-        self.assertEqual((p["plan"]["previous_mode"],p["plan"]["mode"]),("0644","0400"))
         dest.chmod(0o600)
-        self.call(*args,"--apply",p["confirm"],code=4)
         self.assertEqual(dest.read_bytes(),b"next")
-        reply=self.apply(*args)
+        reply=self.execute(*args)
         self.assertEqual((reply["previous_mode"],reply["mode"]),("0600","0400"))
         self.assertEqual(dest.read_bytes(),b"final")
         self.assertEqual(dest.stat().st_mode & 0o777,0o400)
@@ -811,8 +776,7 @@ class FullFlow(unittest.TestCase):
         target.write_bytes(b"keep")
         target.chmod(0o600)
         raw.update(name=path,previous=hashlib.sha256(b"keep").hexdigest(),mode="0644")
-        plan=self.client.change("file/begin",raw,None)
-        upload=self.client.change("file/begin",raw,plan["confirm"])["upload"]
+        upload = self.client.call("file/begin", raw)["upload"]
         target.chmod(0o640)
         self.rejected("file/commit",{"upload":upload},"conflict")
         self.assertEqual(target.read_bytes(),b"keep")
@@ -844,10 +808,10 @@ class FullFlow(unittest.TestCase):
         emit([{**rows[0],"sha256":"0"*64}])
         self.call(*switch,code=5)
         emit(rows)
-        self.assertEqual(self.call(*switch)["plan"]["changes"],2)
         original()
-        first = self.apply(*switch)
+        first = self.execute(*switch)
         self.assertTrue(first["verified"])
+        self.assertEqual(first["changes"],2)
         self.assertEqual((first["uploaded"],first["check_staging"]),(2,[]))
         snap = first["snapshot"]
         self.assertTrue(self.call("build","verify",snap)["verified"])
@@ -859,26 +823,26 @@ class FullFlow(unittest.TestCase):
         self.call("build","verify",snap,code=5)
         self.assertEqual(b.read_bytes(),b"external")
         b.write_bytes(b"test-b.bin")
-        self.apply("build","rollback",snap)
+        self.execute("build","rollback",snap)
         original()
         for flag, code in (("fail",5),("mismatch",5),("stop",7)):
             marker = self.fixture.state / ("test-build-"+flag)
             marker.touch()
             try:
-                failure = self.apply(*switch,result=code)
+                failure = self.execute(*switch,result=code)
             finally:
                 marker.unlink()
             if flag == "stop":
                 self.assertTrue(self.call("build","list")["pending"])
                 self.call("check",code=4)
                 self.assertEqual(a.read_bytes(),b"test-a.bin")
-                self.assertTrue(self.apply("build","recover")["rolled_back"])
+                self.assertTrue(self.execute("build","recover")["rolled_back"])
             else:
                 self.assertTrue(failure["rolled_back"])
             original()
             self.assertFalse(self.call("build","list")["pending"])
         (base / "a.bin").unlink()
-        self.apply("build","use",snap)
+        self.execute("build","use",snap)
         self.assertTrue(self.call("build","verify",snap)["verified"])
 
     def test_09_follow(self):
@@ -965,7 +929,7 @@ class FullFlow(unittest.TestCase):
         content = b"temporary sample" * 18000
         try:
             live.write_bytes(content)
-            meta = self.apply("save","backup",TITLE)["manifest"]
+            meta = self.execute("save","backup",TITLE)["manifest"]
         finally:
             live.write_bytes(orig)
         key = meta["snapshot"]
@@ -1027,8 +991,56 @@ class FullFlow(unittest.TestCase):
         (folder/"new").touch()
         self.rejected("file/export-list",body,"stale")
 
+    def test_11_player_upload(self):
+        folder = self.fixture.base / "data/PPSA74123/players/one"
+        folder.mkdir(parents=True)
+        src = self.fixture.base / "temp-player.ini"
+        remote = "/data/PPSA74123/players/one/"
+        for mode in (0o555, 0o500, 0o000):
+            name = "settings-" + str(mode) + ".ini"
+            args = ["file","put",remote+name,src]
+            src.write_bytes(b"baseline")
+            folder.chmod(mode)
+            try:
+                made = self.call(*args,"--mode","0644")
+                self.assertTrue(made["parent_restored"])
+                self.assertEqual(folder.stat().st_mode & 0o777,mode)
+                self.call(*args,code=4)
+                src.write_bytes(b"updated")
+                reply = self.call(*args,"--replace")
+                self.assertTrue(reply["verified"] and reply["parent_restored"])
+                self.assertEqual((reply["mode"],reply["previous"]),("0644",made["sha256"]))
+                self.assertEqual((self.fixture.state/"files"/reply["backup"]).read_bytes(),b"baseline")
+                self.assertEqual(folder.stat().st_mode & 0o777,mode)
+                self.call(*args,"--replace",made["sha256"],code=4)
+                self.assertEqual(folder.stat().st_mode & 0o777,mode)
+            finally:
+                folder.chmod(0o700)
+            self.assertEqual((folder/name).read_bytes(),b"updated")
+
+    def test_11_player_change(self):
+        folder = self.fixture.base/"data/PPSA74124/players"
+        folder.mkdir(parents=True)
+        name="/data/PPSA74124/players/settings.ini"
+        empty={"name":name,"bytes":0,"sha256":hashlib.sha256(b"").hexdigest()}
+        folder.chmod(0o555)
+        request = self.client.call("file/begin",empty)
+        folder.rename(folder.with_name("original"))
+        folder.mkdir()
+        self.rejected("file/commit",{"upload":request["upload"]},"conflict")
+        self.assertFalse((folder/"settings.ini").exists())
+        folder.with_name("original").chmod(0o700)
+        folder.chmod(0o500)
+        try:
+            request=self.client.call("file/begin",{**empty,"sha256":"a"*64})
+            self.rejected("file/commit",{"upload":request["upload"]},"mismatch")
+            self.assertEqual(folder.stat().st_mode & 0o777,0o500)
+            self.assertFalse((folder/"settings.ini").exists())
+        finally:
+            folder.chmod(0o700)
+
     def test_08_wrong_service_headers(self):
-        for headers in ({}, {"X-PSLink":"2","Origin":"https://example.invalid"}, {"X-PSLink":"2","Host":"example.invalid"}):
+        for headers in ({}, {"X-PSLink":"2"}, {"X-PSLink":"3","Origin":"https://example.invalid"}, {"X-PSLink":"3","Host":"example.invalid"}):
             conn = http.client.HTTPConnection(self.client.host,self.client.port,timeout=3)
             conn.request("POST","/v1/health",b"{}", {"Content-Type":"application/json",**headers})
             self.assertEqual(conn.getresponse().status,400)

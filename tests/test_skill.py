@@ -55,15 +55,11 @@ class Mock(BaseHTTPRequestHandler):
             if key == "installed":
                 result.update(enabled=False, order=["private example"])
         elif self.path in ("/v1/game/launch", "/v1/package/install"):
-            if "ticket" in body:
-                state.writes += 1
-                if state.lost_write:
-                    return
-                result = {"title": TITLE, "session": 81, "job": 43, "accepted": True,
-                          "verified": False, **state.receipt}
-            else:
-                result = {"action": "preview", "ticket": "c" * 32, "expires_in": 120,
-                          "plan": {"title": TITLE, "version": state.game_version}}
+            state.writes += 1
+            if state.lost_write:
+                return
+            result = {"title": TITLE, "session": 81, "job": 43, "accepted": True,
+                      "verified": False, **state.receipt}
         elif self.path == "/v1/package/status":
             if state.lost_status:
                 return
@@ -112,7 +108,7 @@ class SkillTest(unittest.TestCase):
         self.library = True
         self.pending = False
         self.game_version = "1.0"
-        self.version = "0.4.1"
+        self.version = "0.5.0"
         self.single_endpoint = True
         self.receipt = {}
         self.job = {}
@@ -122,7 +118,7 @@ class SkillTest(unittest.TestCase):
         for route, host, version, _ in self.requests:
             self.assertTrue(route.startswith("/v1/"))
             self.assertEqual(host, self.address)
-            self.assertEqual(version, "2")
+            self.assertEqual(version, "3")
 
     def cli(self, *args, code=0):
         proc = subprocess.run([sys.executable, "-B", SCRIPT, *args], env={**os.environ, "PS5_LINK": self.address},
@@ -207,13 +203,11 @@ class SkillTest(unittest.TestCase):
 
         with patch.object(socket.socket, "connect", local_only):
             args = api.parser().parse_args(["--ps5", self.address, "game", "launch", TITLE])
-            preview = api.run(args)
-            self.assertEqual(self.writes, 0)
-            self.assertEqual(preview["expires_in"], 120)
-            self.assertTrue(preview["simulation"])
-            args.apply = preview["confirm"]
-            self.assertEqual(api.run(args)["title"], TITLE)
-        self.assertEqual(len(connections), 6)
+            result = api.run(args)
+            self.assertTrue(result["simulation"])
+            self.assertEqual(result["title"], TITLE)
+            self.assertNotIn("confirm", result)
+        self.assertEqual(len(connections), 3)
         self.assertEqual(self.writes, 1)
         self.assertEqual(set(connections), {self.server.server_address})
 
@@ -254,34 +248,30 @@ class SkillTest(unittest.TestCase):
         self.assertEqual(self.cli("game", "launch", TITLE, code=6)["code"], "version")
         self.assertEqual([r[0] for r in self.requests], ["/v1/health"])
 
-    def test_changed_plan(self):
-        preview = self.cli("game", "launch", TITLE)
-        self.game_version = "2.0"
-        result = self.cli("game", "launch", TITLE, "--apply", preview["confirm"], code=4)
-        self.assertEqual(result["code"], "stale")
-        self.assertEqual(self.writes, 0)
+    def test_direct_once(self):
+        self.cli("game", "launch", TITLE)
+        self.assertEqual(self.writes, 1)
+        self.assertEqual([r[3] for r in self.requests if r[0]=="/v1/game/launch"], [{"title":TITLE}])
 
-    def test_expired_confirmation(self):
-        self.client.health()
-        args = {"title": TITLE}
-        preview = self.client.change("game/launch", args, None)
-        with patch.object(time, "time", return_value=time.time() + 121):
-            with self.assertRaises(api.Failure) as err:
-                self.client.change("game/launch", args, preview["confirm"])
-        self.assertEqual(err.exception.data["code"], "stale")
-        self.assertEqual(self.writes, 0)
+    def test_no_confirmation_options(self):
+        import argparse
+        def walk(parser):
+            for action in parser._actions:
+                self.assertNotIn("--apply",action.option_strings)
+                if isinstance(action,argparse._SubParsersAction):
+                    for child in action.choices.values():
+                        walk(child)
+        walk(api.parser())
 
     def test_lost_receipt(self):
         self.lost_write = True
-        preview = self.cli("game", "launch", TITLE)
-        result = self.cli("game", "launch", TITLE, "--apply", preview["confirm"], code=7)
+        result = self.cli("game", "launch", TITLE, code=7)
         self.assertEqual(result["code"], "uncertain")
         self.assertEqual(self.writes, 1)
 
     def test_lost_install_status(self):
         self.lost_status = True
-        preview = self.cli("game", "install", TITLE)
-        result = self.cli("game", "install", TITLE, "--wait", "2", "--apply", preview["confirm"], code=7)
+        result = self.cli("game", "install", TITLE, "--wait", "2", code=7)
         self.assertEqual(result["code"], "uncertain")
         self.assertEqual(result["job"], 43)
         self.assertEqual(self.writes, 1)
@@ -289,8 +279,7 @@ class SkillTest(unittest.TestCase):
     def test_install_receipt(self):
         for receipt in ({"accepted": False}, {"title": "PPSA54321"}, {"verified": True}, {"job": True}):
             self.receipt = receipt
-            preview = self.cli("game", "install", TITLE)
-            result = self.cli("game", "install", TITLE, "--apply", preview["confirm"], code=7)
+            result = self.cli("game", "install", TITLE, code=7)
             self.assertEqual(result["code"], "uncertain")
         self.assertEqual(self.writes, 4)
         self.assertFalse(any(r[0] == "/v1/package/status" for r in self.requests))
@@ -308,8 +297,7 @@ class SkillTest(unittest.TestCase):
 
     def test_install_wait_mismatched_failure(self):
         self.job = {"verified": False, "state": "failed", "title": "PPSA54321"}
-        preview = self.cli("game", "install", TITLE)
-        result = self.cli("game", "install", TITLE, "--wait", "2", "--apply", preview["confirm"], code=7)
+        result = self.cli("game", "install", TITLE, "--wait", "2", code=7)
         self.assertEqual((result["code"], result["job"], result["title"]), ("uncertain", 43, TITLE))
         self.assertEqual(self.writes, 1)
 

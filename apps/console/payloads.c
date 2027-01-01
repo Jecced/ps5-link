@@ -286,7 +286,7 @@ static unsigned char *bundled(const Module *m, size_t *len) {
     *len = (size_t)n;
     return buf;
 }
-static J *install_module(Request *r, const Module *m, const char *slot, bool remove, const Order *order) {
+static J *install_module(const Module *m, const char *slot, bool remove, const Order *order) {
     int state = module_state(m);
     if (state < 0)
         return error_msg("conflict", "同名应用与本版摘要不符或管理器状态不明");
@@ -298,14 +298,6 @@ static J *install_module(Request *r, const Module *m, const char *slot, bool rem
     unsigned char *data = remove ? NULL : bundled(m, &n);
     if (!remove && !data)
         return error_msg("catalog", "缺少已登记的本地文件或摘要不匹配");
-    J *plan = success(remove ? "payload/uninstall" : "payload/install"), *out = NULL;
-    STR(plan, "module", m->name);
-    STR(plan, "filename", m->file);
-    STR(plan, "sha256", m->sha);
-    if (!authorized(r, plan, &out)) {
-        free(data);
-        return out;
-    }
     Order current;
     if (!fetch_order(&current) || !equal_order(order, &current) || module_state(m) != state ||
         (remove && !own_folder(m))) {
@@ -332,20 +324,15 @@ static J *install_module(Request *r, const Module *m, const char *slot, bool rem
     free(data);
     if (module_state(m) != (int)!remove)
         return unconfirmed("管理器中的应用状态未确认，请先重新列出应用");
-    out = success(remove ? "payload/uninstall" : "payload/install");
+    J *out = success(remove ? "payload/uninstall" : "payload/install");
     STR(out, "module", m->name);
     BOOL(out, "verified", true);
     return out;
 }
-static J *launch_tool(Request *r, const Module *m) {
+static J *launch_tool(const Module *m) {
     if (module_state(m) != 1)
         return error_msg("conflict", "请先安装对应版本的本地工具");
-    J *plan = success("payload/launch"), *out = NULL;
-    STR(plan, "module", m->name);
-    STR(plan, "filename", m->file);
-    STR(plan, "sha256", m->sha);
-    if (!authorized(r, plan, &out))
-        return out;
+    J *out = NULL;
     char token[33], request[256], receipt[256], route[256];
     snprintf(request, sizeof(request), STATE "/%s.request", m->name);
     snprintf(receipt, sizeof(receipt), STATE "/%s.json", m->name);
@@ -464,19 +451,9 @@ static J *order_edit(Request *r, const Order *old) {
     char text[1024];
     if (!join_order(&next, text))
         return error_msg("limit", "启动列表过长");
-    J *plan = success(r->path + sizeof(API) - 1), *out = NULL;
-    PUT(plan, "before", order_array(old));
-    PUT(plan, "after", order_array(&next));
-    BOOL(plan, "enabled", old->enabled);
-    if (m) {
-        if (module_state(m) != 1) {
-            DROP(plan);
-            return error_msg("conflict", "应用与登记内容不一致");
-        }
-        STR(plan, "sha256", m->sha);
-    }
-    if (!authorized(r, plan, &out))
-        return out;
+    J *out = NULL;
+    if (m && module_state(m) != 1)
+        return error_msg("conflict", "应用与登记内容不一致");
     Order fresh;
     if (!fetch_order(&fresh) || !equal_order(old, &fresh) || (m && module_state(m) != 1))
         return error_msg("conflict", "启动设置已被修改");
@@ -536,10 +513,10 @@ J *payload_api(Request *r) {
     char slot[128];
     snprintf(slot, sizeof(slot), "local/%s", m->name);
     if (IS(r->path, API "payload/install"))
-        return install_module(r, m, slot, false, &order);
+        return install_module(m, slot, false, &order);
     if (IS(r->path, API "payload/uninstall"))
-        return install_module(r, m, slot, true, &order);
+        return install_module(m, slot, true, &order);
     if (IS(r->path, API "payload/launch"))
-        return launch_tool(r, m);
+        return launch_tool(m);
     return error_msg("route", "未知应用操作");
 }

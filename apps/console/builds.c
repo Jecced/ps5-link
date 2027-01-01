@@ -343,17 +343,16 @@ static J *execute_build(Request *r, const J *doc, Group *g, enum Action op) {
     }
     if (!idle(g) || appearance_pending() || save_protection_active())
         return error_msg("busy", "请先退出目标游戏并完成待恢复操作");
-    J *plan = describe(g, action), *reply = NULL;
-    if (op != SWITCH)
-        STR(plan, "source", strval(doc, "snapshot"));
-    if (op != RECOVER && integer(plan, "changes", -1) == 0) {
-        DROP(plan);
+    J *reply = NULL;
+    bool changed = false;
+    for (int i = 0; i < g->count; i++)
+        if (!same(&g->files[i].before, &g->files[i].after))
+            changed = true;
+    if (op != RECOVER && !changed) {
         reply = describe(g, "unchanged");
         BOOL(reply, "verified", true);
         return reply;
     }
-    if (!authorized(r, plan, &reply))
-        return reply;
     if (op == RECOVER) {
         if (!restore(g))
             return unconfirmed("尚未确认恢复，保留恢复记录");

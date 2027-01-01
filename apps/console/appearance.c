@@ -467,8 +467,6 @@ static J *change_art(Request *r, const J *game, Change *cs) {
         out = success("unchanged");
         goto done;
     }
-    if (!authorized(r, cJSON_Duplicate(plan, true), &out))
-        goto done;
     if (image) {
         char path[256];
         snprintf(path, sizeof(path), STATE "/files/%s.psart", hash);

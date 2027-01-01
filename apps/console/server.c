@@ -105,6 +105,10 @@ static void answer(int client, int status, J *obj) {
 }
 
 static J *dispatch(Request *r) {
+    /* 旧版本的试探请求不能当作执行命令。 */
+    if (ITEM(r->body, "ticket") || ITEM(r->body, "preview") || ITEM(r->body, "confirm") ||
+        ITEM(r->body, "apply"))
+        return error_msg("input", "不支持旧版操作参数，请升级客户端");
     if (IS(r->path, API "health")) {
         J *result = success("health");
         STR(result, "service", "ps5-link");
@@ -126,9 +130,6 @@ static J *dispatch(Request *r) {
         return result;
     }
     if (IS(r->path, API "exit")) {
-        J *out = NULL;
-        if (!authorized(r, success("exit"), &out))
-            return out;
         should_stop = 1;
         return success("exit");
     }
@@ -220,7 +221,7 @@ static bool handle(int client, uint32_t addr) {
             content = true;
         }
         if (same(field, nl, "X-PSLink")) {
-            if (proto || !same(v, vl, "2"))
+            if (proto || !same(v, vl, "3"))
                 goto end;
             proto = true;
         }

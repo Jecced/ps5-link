@@ -68,27 +68,22 @@ class Changes(unittest.TestCase):
         self.assertEqual(p.returncode, code, p.stdout + p.stderr)
         return json.loads(p.stdout)
 
-    def apply(self, *args, code=0):
-        p = self.cli(*args)
-        self.assertEqual(p["action"], "preview")
-        return self.cli(*args, "--apply", p["confirm"], code=code)
-
     def test_local_app(self):
-        self.apply("file", "put", self.sample.name, self.sample)
-        self.assertTrue(self.apply("payload", "install", "timer")["verified"])
-        ack = self.apply("payload", "launch", "timer")
+        self.cli("file", "put", self.sample.name, self.sample)
+        self.assertTrue(self.cli("payload", "install", "timer")["verified"])
+        ack = self.cli("payload", "launch", "timer")
         self.assertTrue(ack["accepted"])
         self.assertFalse(ack["verified"])
-        self.apply("payload", "enable", "timer")
+        self.cli("payload", "enable", "timer")
         self.assertEqual(self.f.order, BASE_ORDER + ",local/timer")
-        self.apply("payload", "move", "timer", "--after", "web-file-mgr")
+        self.cli("payload", "move", "timer", "--after", "web-file-mgr")
         self.assertEqual(self.f.order.split(",")[2], "local/timer")
-        self.apply("payload", "move", "timer", "--position", "2")
+        self.cli("payload", "move", "timer", "--position", "2")
         self.assertEqual(self.f.order.split(",")[1], "local/timer")
         self.assertEqual(self.cli("payload", "uninstall", "timer", code=6)["code"], "protected")
-        self.apply("payload", "disable", "timer")
+        self.cli("payload", "disable", "timer")
         self.assertEqual(self.f.order, BASE_ORDER)
-        self.apply("payload", "uninstall", "timer")
+        self.cli("payload", "uninstall", "timer")
         self.assertFalse(self.f.slots)
         self.assertTrue((self.f.state / "files/timer.elf").exists())
 
@@ -109,9 +104,8 @@ class Changes(unittest.TestCase):
         f.slots["local/timer"] = {"slot": "local/timer", "kind": "local", "filename": "timer.elf",
                                   "path": "./data/pldmgr/payloads/local/timer/timer.elf"}
         try:
-            p = self.cli("payload", "enable", "timer")
             binary.write_bytes(b"changed")
-            self.cli("payload", "enable", "timer", "--apply", p["confirm"], code=4)
+            self.cli("payload","enable","timer",code=4)
             self.cli("payload", "launch", "timer", code=4)
             self.assertEqual(self.f.order, BASE_ORDER)
         finally:
@@ -122,16 +116,16 @@ class Changes(unittest.TestCase):
     def test_insert_before_protected_boundary(self):
         original = "local/system,local/web-file-mgr,local/system2"
         self.f.order = original
-        self.apply("payload", "install", "pslinkclock")
-        self.apply("payload", "enable", "pslinkclock", "--after", "web-file-mgr")
+        self.cli("payload", "install", "pslinkclock")
+        self.cli("payload", "enable", "pslinkclock", "--after", "web-file-mgr")
         self.assertEqual(self.f.order, "local/system,local/web-file-mgr,local/pslinkclock,local/system2")
-        self.apply("payload", "disable", "pslinkclock")
+        self.cli("payload", "disable", "pslinkclock")
         self.assertEqual(self.f.order, original)
-        self.apply("payload", "uninstall", "pslinkclock")
+        self.cli("payload", "uninstall", "pslinkclock")
 
     def test_language_and_restore(self):
         self.assertEqual(len(self.cli("appearance", "inspect", TITLE)["name"]), 3)
-        result = self.apply("appearance", "rename", TITLE, "新标题")
+        result = self.cli("appearance", "rename", TITLE, "新标题")
         self.assertFalse(result["display_verified"])
         report = self.cli("appearance", "inspect", TITLE)
         for row in report["name"]:
@@ -142,7 +136,7 @@ class Changes(unittest.TestCase):
             self.assertEqual(meta["localizedParameters"]["en-US"]["titleName"], "original")
             self.assertEqual(meta["unrelated"], [9, 8])
         self.assertIn(result["backup"], {x["snapshot"] for x in self.cli("appearance", "backups", TITLE)["backups"]})
-        self.apply("appearance", "restore", TITLE, result["backup"])
+        self.cli("appearance", "restore", TITLE, result["backup"])
         self.assertTrue(all((d / "param.json").read_bytes() == self.original for d in self.dirs))
 
     def test_images(self):
@@ -151,15 +145,12 @@ class Changes(unittest.TestCase):
                 src = self.f.base / name
                 src.write_bytes(blank_png(512, 512) if kind == "icon" else blank_dds())
                 args = ("appearance", "image", TITLE, kind, src)
-                before = self.cli("file", "list")
-                p = self.cli(*args)
-                self.assertEqual(before, self.cli("file", "list"))
-                result = self.cli(*args, "--apply", p["confirm"])
+                result = self.cli(*args)
                 self.assertEqual(result["copies"], 3)
                 for d in self.dirs:
                     self.assertEqual((d / name).read_bytes(), src.read_bytes())
                 self.assertEqual(self.cli(*args)["action"], "unchanged")
-                self.apply("appearance", "restore", TITLE, result["backup"])
+                self.cli("appearance", "restore", TITLE, result["backup"])
                 self.assertTrue(all((d / name).read_bytes() == b"original " + name.encode() for d in self.dirs))
 
     def test_invalid_art(self):
@@ -167,14 +158,11 @@ class Changes(unittest.TestCase):
         raw = bytearray(blank_png(512, 512))
         raw[44] ^= 1
         src.write_bytes(raw)
-        self.apply("appearance", "image", TITLE, "icon", src, code=2)
+        self.cli("appearance", "image", TITLE, "icon", src, code=2)
         self.assertEqual((self.meta / "icon0.png").read_bytes(), b"original icon0.png")
 
-    def test_preview_conflict(self):
+    def test_appearance_conflict(self):
         args = ("appearance", "rename", TITLE, "changed")
-        p = self.cli(*args)
-        (self.sys / "param.json").write_bytes(self.original + b" ")
-        self.cli(*args, "--apply", p["confirm"], code=4)
         self.f.games[0]["mounted"] = True
         self.cli(*args, code=4)
         self.f.games[0]["mounted"] = False
@@ -186,26 +174,26 @@ class Changes(unittest.TestCase):
         marker = self.f.state / "art-fail"
         marker.touch()
         try:
-            self.apply("appearance", "rename", TITLE, "测试", code=6)
+            self.cli("appearance", "rename", TITLE, "测试", code=6)
         finally:
             marker.unlink()
         self.assertTrue(all((d / "param.json").read_bytes() == self.original for d in self.dirs))
         self.assertFalse((self.f.state / "appearance/pending.json").exists())
 
     def test_pending_recovery(self):
-        r = self.apply("appearance", "rename", TITLE, "临时名称")
+        r = self.cli("appearance", "rename", TITLE, "临时名称")
         (self.sys / "param.json").write_bytes(self.original)
         marker = self.f.state / "appearance/pending.json"
         marker.write_text(json.dumps({"snapshot": r["backup"], "title": TITLE}), encoding="utf-8")
         self.assertTrue(self.cli("check", code=4)["appearance_pending"])
         self.cli("game", "launch", TITLE, code=4)
         self.cli("appearance", "rename", TITLE, "阻止", code=4)
-        self.apply("appearance", "restore", TITLE, r["backup"])
+        self.cli("appearance", "restore", TITLE, r["backup"])
         self.assertFalse(marker.exists())
         self.assertTrue(all((d / "param.json").read_bytes() == self.original for d in self.dirs))
 
     def test_restore_changed(self):
-        r = self.apply("appearance", "rename", TITLE, "临时名称")
+        r = self.cli("appearance", "rename", TITLE, "临时名称")
         path = self.meta / "param.json"
         path.write_bytes(self.original + b" ")
         self.cli("appearance", "restore", TITLE, r["backup"], code=4)
@@ -224,14 +212,14 @@ class Changes(unittest.TestCase):
         path = folder / "param.sfo"
         path.write_bytes(sfo)
         self.cli("appearance", "rename", NEW, "大" * 20, code=4)
-        r = self.apply("appearance", "rename", NEW, "新标题")
+        r = self.cli("appearance", "rename", NEW, "新标题")
         self.assertEqual(path.read_bytes()[96:105], "新标题".encode())
-        self.apply("appearance", "restore", NEW, r["backup"])
+        self.cli("appearance", "restore", NEW, r["backup"])
         self.assertEqual(path.read_bytes(), sfo)
         (folder / "pic0.png").write_bytes(b"old")
         source = self.f.base / "cover.png"
         source.write_bytes(blank_png(1920, 1080))
-        self.apply("appearance", "image", NEW, "cover", source)
+        self.cli("appearance", "image", NEW, "cover", source)
         self.assertEqual((folder / "pic0.png").read_bytes(), source.read_bytes())
 
 

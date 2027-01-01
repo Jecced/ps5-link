@@ -25,7 +25,7 @@
 #include "cJSON.h"
 #include "sha-256.h"
 
-#define VERSION "0.4.1"
+#define VERSION "0.5.0"
 #define API "/v1/"
 #define PORT_DEFAULT 9230
 #ifdef PSL_TEST
@@ -99,7 +99,6 @@ bool unique_keys(J *obj);
 J *error_msg(const char *code, const char *msg);
 J *success(const char *action);
 J *unconfirmed(const char *msg);
-bool authorized(Request *r, J *plan, J **out);
 bool random_hex(char out[33]);
 HttpReply service(bool manager, bool post, const char *route, const void *payload, size_t size,
                   const char *content_type);

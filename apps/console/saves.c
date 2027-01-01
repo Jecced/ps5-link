@@ -386,21 +386,13 @@ static bool restore_image(const Target *target, const char *source, const FileSe
     return ok;
 }
 
-static J *restore(Request *r, const Target *t, const FileSet *live, const char *id, const char *from,
+static J *restore(const Target *t, const FileSet *live, const char *id, const char *from,
                   const FileSet *source, bool recovering) {
     if (!same_layout(live, source))
         return error_msg("layout", "存档布局与备份不同，不建立或删除档位");
     if (IS(live->sum, source->sum) && !recovering)
         return success("unchanged");
-    J *plan = success(recovering ? "save/recover" : "save/restore"), *out = NULL;
-    STR(plan, "title", t->title);
-    STR(plan, "profile", t->profile);
-    STR(plan, "snapshot", id);
-    STR(plan, "current_sha256", live->sum);
-    STR(plan, "restore_sha256", source->sum);
-    NUM(plan, "bytes", (double)source->total);
-    if (!authorized(r, plan, &out))
-        return out;
+    J *out = NULL;
     J *before = NULL;
     if (!recovering) {
         before = capture(t, live);
@@ -561,7 +553,7 @@ static J *handle_snapshot(Request *r, const char *id, FileSet *set, FileSet *liv
     DROP(meta);
     if (count != 1 || !game_idle() || !scan(target.dir, live, true))
         return error_msg("conflict", "未找到同一档案和标题的唯一存档，或游戏仍在运行");
-    return restore(r, &target, live, id, dir, set, recovering);
+    return restore(&target, live, id, dir, set, recovering);
 }
 
 static J *operations(Request *r, FileSet *live, FileSet *stored) {
@@ -630,19 +622,12 @@ static J *operations(Request *r, FileSet *live, FileSet *stored) {
         return error_msg("busy", "备份前请先保存并退出游戏");
     if (enumerate_saves(title, profile, NULL, &target) != 1 || !scan(target.dir, live, true))
         return error_msg("conflict", "存档不存在、无法完整读取或存在多个档案，请核对存档列表");
-    J *plan = success("save/backup"), *out = NULL;
-    STR(plan, "title", title);
-    STR(plan, "profile", target.profile);
-    STR(plan, "sha256", live->sum);
-    NUM(plan, "bytes", (double)live->total);
-    if (!authorized(r, plan, &out))
-        return out;
     if (!make_directory(BACKUPS))
         return error_msg("io", "无法建立备份区，未写入");
     J *meta = capture(&target, live);
     if (!meta)
         return error_msg("conflict", "备份期间内容变化或无法完整写入，未发布备份");
-    out = success("save/backup");
+    J *out = success("save/backup");
     PUT(out, "manifest", meta);
     BOOL(out, "verified", true);
     return out;

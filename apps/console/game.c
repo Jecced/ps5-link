@@ -212,15 +212,10 @@ J *game_api(Request *r) {
         return available ? error_msg("not_installed", "未找到唯一的已安装游戏")
                          : error_msg("library", "无法核实主机游戏列表，未执行操作");
     }
-    J *plan = success(closing ? "game/close" : "game/launch");
-    STR(plan, "title", id);
-    NUM(plan, "session", before.app);
-    PUT(plan, "target", target);
-    if (closing)
-        STR(plan, "warning", "关闭前确认游戏已经保存，未保存的进度可能丢失");
-    J *out = NULL;
-    if (!authorized(r, plan, &out))
-        return out;
+    DROP(target);
+    Snapshot fresh;
+    if (snapshot(&fresh) || fresh.app != before.app || (closing && !IS(fresh.title, id)))
+        return error_msg("conflict", "运行实例已变化，未执行");
     int rc = transition(id, before.app, closing);
     if (rc) {
         J *err = error_msg("system", "应用服务未确认操作，先核实游戏状态");
@@ -242,7 +237,7 @@ J *game_api(Request *r) {
                 stable = 0;
             previous = current.app;
             if (++stable >= (closing ? 4 : 8)) {
-                out = status_json(closing ? "game/close" : "game/launch", &current);
+                J *out = status_json(closing ? "game/close" : "game/launch", &current);
                 BOOL(out, "verified", true);
                 if (closing) {
                     STR(out, "closed", id);
