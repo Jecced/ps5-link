@@ -25,7 +25,7 @@
 #include "cJSON.h"
 #include "sha-256.h"
 
-#define VERSION "0.5.3"
+#define VERSION "0.5.4"
 #define API "/v1/"
 #define PORT_DEFAULT 9230
 #ifdef PSL_TEST
@@ -116,6 +116,16 @@ J *game_api(Request *r);
 J *package_api(Request *r);
 J *payload_api(Request *r);
 J *save_api(Request *r);
+typedef struct {
+    char name[512], tag[65];
+    struct stat st;
+    mode_t wanted;
+    bool changed;
+} TreeItem;
+
+J *prepare_parent(TreeItem *parent, const char *name, mode_t add, const struct stat *expected);
+J *finish_parent(TreeItem *parent, J *result, bool destination);
+J *file_failure(J *out, const char *path, const char *phase, int err);
 bool game_path(char out[512], const char *name, bool directory);
 bool build_pending(void);
 J *build_api(Request *r);

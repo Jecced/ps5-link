@@ -13,6 +13,7 @@ typedef struct {
 typedef struct {
     char relative[360], name[512], path[512];
     Image before, after;
+    struct stat parent;
 } Entry;
 typedef struct {
     Entry files[MAX_FILES];
@@ -134,18 +135,27 @@ static J *prepare(Group *g, const J *doc, enum Action op) {
                          IS(root, "data") ? "" : "/", title, rel) ||
             !game_path(e->path, e->name, false))
             return error_msg("input", "目标必须是同一游戏内的普通文件，父目录必须已存在");
+        char parent[512];
+        strcpy(parent, e->path);
+        *strrchr(parent, '/') = 0;
+        if (lstat(parent, &e->parent) || !S_ISDIR(e->parent.st_mode)) {
+            int err = errno;
+            return file_failure(error_msg("conflict", "父目录已变化"), e->name, "parent_stat", err);
+        }
         strcpy(e->relative, rel);
         for (int j = 0; j < i; j++)
             if (!strcasecmp(g->files[j].relative, rel))
                 return error_msg("input", "目标路径重复");
         Image live = {0}, old = {0}, next = {0};
         if (!current(e, &live))
-            return error_msg("io", "无法读取和校验现有文件，未切换");
+            return file_failure(error_msg("io", "无法读取和校验现有文件，未切换"), e->name, "read_original",
+                                0);
         if (!get_image(row, false, &next, *live.sha ? live.mode : 0600) || (op == SWITCH && !*next.sha) ||
             (op != SWITCH && !get_image(row, true, &old, 0600)))
             return error_msg("input", "文件长度、摘要或权限无效");
         if (op == ROLLBACK && !same(&live, &next))
-            return error_msg("conflict", "当前文件已偏离该版本，未覆盖后续修改");
+            return file_failure(error_msg("conflict", "当前文件已偏离该版本，未覆盖后续修改"), e->name,
+                                "compare_original", 0);
         if (op == RECOVER && !same(&live, &next) && !same(&live, &old))
             return unconfirmed("中断后的文件不属于原版本或目标版本，请保留现场核查");
         e->before = op == RECOVER ? old : live;
@@ -186,46 +196,94 @@ static bool archive(const Image *v, const char *old_path) {
         return false;
     return valid_copy(dest, v);
 }
-static bool install(const Entry *e, const Image *from, const Image *to) {
-    if (same(from, to))
-        return matches(e, to);
-    if (!*to->sha)
-        return matches(e, from) && !unlink(e->path) && matches(e, to);
-    char src[512], tmp[512], nonce[33];
-    if (!blob_path(src, to->sha) || !random_hex(nonce) ||
-        !path_format(tmp, sizeof(tmp), BUILDS "/.new-%s", nonce) || !space_for(STATE, to->bytes) ||
-        !copy_verify(src, tmp, to->sha))
-        return false;
-    struct stat st;
-    bool ok =
-        !chmod(tmp, to->mode) && !lstat(tmp, &st) && (st.st_mode & 07777) == to->mode && matches(e, from);
-    if (!ok || rename(tmp, e->path)) {
-        unlink(tmp);
-        return false;
-    }
-    return matches(e, to);
+static J *problem(const Entry *e, const char *phase, int err) {
+    return file_failure(error_msg("mismatch", "版本文件操作失败"), e->name, phase, err);
 }
-static bool verify_group(const Group *g, bool original) {
+
+/* 在缓存目录完成大文件准备，只在实际发布时临时调整目标父目录。 */
+static J *install(const Entry *e, const Image *from, const Image *to) {
+    if (same(from, to))
+        return matches(e, to) ? NULL : problem(e, "verify", 0);
+    char tmp[512] = "";
+    if (*to->sha) {
+        char src[512], nonce[33];
+        if (!blob_path(src, to->sha) || !random_hex(nonce) ||
+            !path_format(tmp, sizeof(tmp), BUILDS "/.new-%s", nonce) || !space_for(STATE, to->bytes))
+            return problem(e, "stage", 0);
+        errno = 0;
+        if (!copy_verify(src, tmp, to->sha))
+            return problem(e, "copy", errno);
+        struct stat st;
+        errno = 0;
+        if (chmod(tmp, to->mode) || lstat(tmp, &st) || (st.st_mode & 07777) != to->mode) {
+            int err = errno;
+            unlink(tmp);
+            return problem(e, "stage_mode", err);
+        }
+    }
+    TreeItem parent = {0};
+    J *fail = prepare_parent(&parent, e->name, 0300, &e->parent);
+    if (!fail && !matches(e, from))
+        fail = problem(e, "compare_original", 0);
+#ifdef PSL_TEST
+    if (!fail && !access(STATE "/test-build-rename-denied", F_OK) && strstr(e->relative, "user/"))
+        fail = problem(e, "rename", EACCES);
+#endif
+    if (!fail) {
+        if (*to->sha) {
+            if (rename(tmp, e->path))
+                fail = problem(e, "rename", errno);
+            else
+                *tmp = 0;
+        } else if (unlink(e->path))
+            fail = problem(e, "unlink", errno);
+    }
+    if (*tmp)
+        unlink(tmp);
+    if (parent.changed) {
+        J *out = finish_parent(&parent, fail ? fail : success("build/install"), false);
+        if (!TRUEVAL(ITEM(out, "ok")))
+            return out;
+        DROP(out);
+    }
+    if (fail)
+        return fail;
+    return matches(e, to) ? NULL : problem(e, "verify", 0);
+}
+static const Entry *different(const Group *g, bool original) {
     for (int i = 0; i < g->count; i++) {
         const Entry *e = g->files + i;
         if (!matches(e, original ? &e->before : &e->after))
-            return false;
+            return e;
     }
-    return true;
+    return NULL;
 }
-static bool restore(const Group *g) {
-    /* 只回退本次已发布的对象，不覆盖其他进程写入的内容。 */
-    bool ok = true;
+static J *restore(const Group *g) {
+    /* 逆序继续恢复其余原件，保留首个无法恢复的具体原因。 */
+    J *first = NULL;
     for (int i = g->count - 1; i >= 0; i--) {
         const Entry *e = g->files + i;
         if (!idle(g))
-            return false;
+            return first ? first : problem(e, "game_state", 0);
         if (matches(e, &e->before))
             continue;
-        if (!matches(e, &e->after) || !install(e, &e->after, &e->before))
-            ok = false;
+        J *fault =
+            matches(e, &e->after) ? install(e, &e->after, &e->before) : problem(e, "rollback_conflict", 0);
+        if (!first)
+            first = fault;
+        else
+            DROP(fault);
     }
-    return ok && verify_group(g, true) && !unlink(PENDING);
+    if (first)
+        return first;
+    const Entry *bad = different(g, true);
+    if (bad)
+        return problem(bad, "rollback_verify", 0);
+    if (unlink(PENDING)) {
+        int err = errno;
+        return file_failure(unconfirmed("恢复记录未清理"), PENDING, "rollback_journal", err);
+    }
+    return NULL;
 }
 
 static J *commit_group(Group *g, const char *action) {
@@ -238,7 +296,8 @@ static J *commit_group(Group *g, const char *action) {
     for (int i = 0; i < g->count; i++) {
         Entry *e = g->files + i;
         if (!archive(&e->before, e->path) || !archive(&e->after, NULL))
-            return error_msg("mismatch", "版本缓存、原件备份或空间核验失败，目标未改动");
+            return file_failure(error_msg("mismatch", "版本缓存、原件备份或空间核验失败，目标未改动"),
+                                e->name, "archive", 0);
         if (largest < e->after.bytes)
             largest = e->after.bytes;
         if (largest < e->before.bytes)
@@ -246,7 +305,7 @@ static J *commit_group(Group *g, const char *action) {
     }
     if (!space_for(STATE, largest))
         return error_msg("space", "发布临时空间不足");
-    if (!idle(g) || !verify_group(g, true) || build_pending())
+    if (!idle(g) || different(g, true) || build_pending())
         return error_msg("conflict", "游戏状态或原文件已变化，未发布");
     J *journal = describe(g, action);
     STR(journal, "snapshot", id);
@@ -258,28 +317,44 @@ static J *commit_group(Group *g, const char *action) {
             unlink(stage);
         return error_msg("io", "无法写入恢复记录，目标未改动");
     }
-    bool ok = true;
-    for (int i = 0; i < g->count && ok; i++) {
+    J *fault = NULL;
+    for (int i = 0; i < g->count && !fault; i++) {
         Entry *e = g->files + i;
-        ok = idle(g) && install(e, &e->before, &e->after);
+        fault = idle(g) ? install(e, &e->before, &e->after) : problem(e, "game_state", 0);
 #ifdef PSL_TEST
-        if (i == 0 && !access(STATE "/test-build-stop", F_OK))
+        if (!fault && i == 0 && !access(STATE "/test-build-stop", F_OK))
             return unconfirmed("模拟进程中断");
-        if (i == 0 && !access(STATE "/test-build-fail", F_OK))
-            ok = false;
+        if (!fault && i == 0 && !access(STATE "/test-build-fail", F_OK))
+            fault = problem(e, "simulated", 0);
 #endif
     }
-    bool verified = ok && verify_group(g, false);
+    const Entry *bad = fault ? NULL : different(g, false);
 #ifdef PSL_TEST
-    if (!access(STATE "/test-build-mismatch", F_OK))
-        verified = false;
+    if (!fault && !access(STATE "/test-build-mismatch", F_OK))
+        bad = g->files;
 #endif
-    if (!verified || rename(PENDING, record)) {
-        bool rolled = restore(g);
-        J *fail = rolled ? error_msg("mismatch", "发布或校验失败，已恢复整组原件并回读")
-                         : unconfirmed("无法确认整组恢复，请检查 build list 和 build recover");
-        BOOL(fail, "rolled_back", rolled);
-        BOOL(fail, "build_pending", !rolled);
+    if (bad)
+        fault = problem(bad, "group_verify", 0);
+    if (!fault && rename(PENDING, record)) {
+        int err = errno;
+        fault = file_failure(error_msg("io", "无法发布版本记录"), PENDING, "journal", err);
+    }
+    if (fault) {
+        J *rollback = restore(g);
+        bool restored = !rollback;
+        bool permissions_ok = !cJSON_IsFalse(ITEM(fault, "parent_restored"));
+        J *fail = !restored         ? unconfirmed("无法确认整组恢复，请检查 build list 和 build recover")
+                  : !permissions_ok ? unconfirmed("原件已恢复，父目录权限恢复未核实")
+                                    : error_msg("mismatch", "发布或校验失败，已恢复整组原件并回读");
+        BOOL(fail, "rolled_back", restored);
+        BOOL(fail, "build_pending", !restored);
+        if (rollback)
+            PUT(fail, "rollback_error", rollback);
+        J *field;
+        EACH (field, fault)
+            if (!ITEM(fail, field->string))
+                PUT(fail, field->string, cJSON_Duplicate(field, true));
+        DROP(fault);
         return fail;
     }
     J *out = describe(g, action);
@@ -354,8 +429,13 @@ static J *execute_build(Request *r, const J *doc, Group *g, enum Action op) {
         return reply;
     }
     if (op == RECOVER) {
-        if (!restore(g))
-            return unconfirmed("尚未确认恢复，保留恢复记录");
+        J *fault = restore(g);
+        if (fault) {
+            J *err = unconfirmed("尚未确认恢复，保留恢复记录");
+            PUT(err, "rollback_error", fault);
+            BOOL(err, "build_pending", true);
+            return err;
+        }
         reply = success(action);
         BOOL(reply, "verified", true);
         BOOL(reply, "rolled_back", true);

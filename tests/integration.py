@@ -84,7 +84,7 @@ class FullFlow(unittest.TestCase):
                 path.unlink()
 
     def test_01_health_and_game(self):
-        self.assertEqual(self.call("health")["version"], "0.5.3")
+        self.assertEqual(self.call("health")["version"], "0.5.4")
         services = self.call("services")
         self.assertTrue(services["payload_manager"] and services["game_library"])
         self.assertEqual([x["title"] for x in self.call("game", "list")["games"]], [TITLE])
@@ -887,6 +887,117 @@ class FullFlow(unittest.TestCase):
         self.rejected("file/commit",{"upload":upload},"conflict")
         self.assertEqual(target.read_bytes(),b"keep")
         self.assertEqual(target.stat().st_mode & 0o777,0o640)
+
+    def test_09_group_parent(self):
+        base = self.fixture.base
+        root = base/"data/PPSA81209"
+        directory = root/"user"
+        directory.mkdir(parents=True)
+        ini = directory/"settings.ini"
+        first = root/"program.bin"
+        first.write_bytes(b"original")
+        ini.write_bytes(b"old")
+        ini.chmod(0o666)
+        (base/"group-a").write_bytes(b"updated")
+        (base/"group-b").write_bytes(b"config")
+        manifest=base/"two.json"
+        manifest.write_text(json.dumps(dict(title=root.name,label="perm",root="data",files=[
+            {"local":"group-a","path":"program.bin"},
+            {"local":"group-b","path":"user/settings.ini","mode":"0666"}])),encoding="utf-8")
+        directory.chmod(0o555)
+        def mode():
+            self.assertEqual(directory.stat().st_mode & 0o777,0o555)
+        try:
+            switch=("build","switch",manifest)
+            marker=self.fixture.state/"test-build-rename-denied"
+            marker.touch()
+            try:
+                fail=self.call(*switch,code=5)
+            finally:
+                marker.unlink()
+            self.assertTrue(fail["parent_restored"] and fail["rolled_back"])
+            self.assertEqual((fail["failed_path"],fail["phase"],fail["errno"]),
+                             ("/data/PPSA81209/user/settings.ini","rename",13))
+            self.assertEqual((first.read_bytes(),ini.read_bytes()),(b"original",b"old"))
+            mode()
+            snap=self.call(*switch)["snapshot"]
+            self.assertEqual((first.read_bytes(),ini.read_bytes()),(b"updated",b"config"))
+            mode()
+            self.assertTrue(self.call("build","rollback",snap)["verified"])
+            self.assertEqual((first.read_bytes(),ini.read_bytes()),(b"original",b"old"))
+            mode()
+            self.assertTrue(self.call("build","use",snap)["verified"])
+            mode()
+        finally:
+            directory.chmod(0o755)
+
+    @unittest.skipUnless(os.geteuid() == 0, "仅在隔离的 root 测试进程内设置临时目录属主")
+    def test_09_foreign_parent(self):
+        # 用真实的不同属主及两种属组关系重现玩家目录的 0755 模式。
+        base=self.fixture.base
+        for title,gid in (("PPSA81218",os.getegid()),("PPSA81219",64501)):
+            root=base/"data"/title
+            player=root/"user"
+            player.mkdir(parents=True)
+            cfg=player/"settings.ini"
+            cfg.write_bytes(b"old")
+            cfg.chmod(0o666)
+            os.chown(player,64500,gid)
+            player.chmod(0o755)
+            src=base/"settings.ini"
+            src.write_bytes(b"single")
+            target=f"/data/{title}/user/settings.ini"
+            result=self.call("file","put",target,src,"--replace","--mode","0666")
+            self.assertTrue(result["parent_restored"])
+            self.assertEqual((player.stat().st_uid,player.stat().st_gid,player.stat().st_mode & 0o777),
+                             (64500,gid,0o755))
+            self.assertEqual(cfg.read_bytes(),b"single")
+            (root/"program.bin").write_bytes(b"before")
+            src.write_bytes(b"group")
+            man=base/"owner.json"
+            man.write_text(json.dumps(dict(title=title,label="foreign",root="data",files=[
+                {"local":"settings.ini","path":"program.bin"},
+                {"local":"settings.ini","path":"user/settings.ini","mode":"0666"}])),encoding="utf-8")
+            snap=self.call("build","switch",man)["snapshot"]
+            self.assertEqual(cfg.read_bytes(),b"group")
+            self.assertEqual(player.stat().st_mode & 0o777,0o755)
+            self.assertTrue(self.call("build","rollback",snap)["verified"])
+            self.assertEqual((cfg.read_bytes(),(root/"program.bin").read_bytes()),(b"single",b"before"))
+            self.assertEqual((player.stat().st_uid,player.stat().st_gid,player.stat().st_mode & 0o777),
+                             (64500,gid,0o755))
+
+    def test_09_receipt(self):
+        base=self.fixture.base
+        root=base/"data/PPSA81210"
+        root.mkdir()
+        data=b"receipt-test"
+        sha=hashlib.sha256(data).hexdigest()
+        (self.fixture.state/"files").mkdir(exist_ok=True)
+        (self.fixture.state/"files"/("build-"+sha+".bin")).write_bytes(data)
+        doc=dict(title=root.name,label="receipt",root="data",
+                 files=[dict(path="test.ini",bytes=len(data),sha256=sha,mode="0644")])
+        calls=[]
+        request=http.client.HTTPConnection.request
+        def record(client,method,path,*args,**kwargs):
+            calls.append(path)
+            return request(client,method,path,*args,**kwargs)
+        read=http.client.HTTPResponse.read
+        def discard_once(response,*args,**kwargs):
+            raw=read(response,*args,**kwargs)
+            if len(calls)==1:
+                raise ConnectionResetError("模拟回执丢失")
+            return raw
+        with patch.object(http.client.HTTPConnection,"request",record), patch.object(http.client.HTTPResponse,"read",discard_once):
+            result=self.client.call("build/switch",doc)
+        self.assertEqual(calls,["/v1/build/switch","/v1/receipt","/v1/build/verify"])
+        self.assertTrue(result["receipt_recovered"] and result["verified"])
+        self.assertEqual((root/"test.ini").read_bytes(),data)
+        self.assertEqual(sum(x["title"]==root.name for x in self.client.call("build/list")["snapshots"]),1)
+        calls.clear()
+        with patch.object(http.client.HTTPConnection,"request",record), patch.object(http.client.HTTPResponse,"read",discard_once):
+            failed=self.rejected("file/delete",{"path":"/data/no-such-directory/missing"},"input")
+        self.assertEqual(calls,["/v1/file/delete","/v1/receipt"])
+        self.rejected("receipt",{"operation":"build/switch","id":"0"*32},"missing")
 
     def test_09_build(self):
         base = self.fixture.base

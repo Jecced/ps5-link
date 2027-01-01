@@ -38,7 +38,7 @@ class Mock(BaseHTTPRequestHandler):
                 self.send_header("Location", "https://example.invalid/")
                 self.end_headers()
                 return
-            result = {"service": "ps5-link", "api": 1, "version": state.version,
+            result = {"service": "ps5-link", "api": 1, "version": state.version, **state.protocol,
                       "port": self.server.server_port, "simulation": True, "single_endpoint": state.single_endpoint}
         elif self.path == "/v1/services":
             result = {"game_library": state.library, "payload_manager": True}
@@ -109,6 +109,7 @@ class SkillTest(unittest.TestCase):
         self.pending = False
         self.game_version = "1.0"
         self.version = "0.5.3"
+        self.protocol = {}
         self.single_endpoint = True
         self.receipt = {}
         self.job = {}
@@ -217,6 +218,20 @@ class SkillTest(unittest.TestCase):
             with self.assertRaises(api.Failure):
                 api.Link(address)
         self.assertEqual(self.requests, [])
+
+    def test_protocol_negotiation(self):
+        for version in ("0.5.2","0.5.3"):
+            self.version=version
+            self.assertEqual(self.cli("health")["version"],version)
+        self.version="0.5.2"
+        self.assertEqual(self.cli("file","upload-status",code=6)["code"],"version")
+        self.version="0.5.9"
+        self.assertEqual(self.cli("health",code=6)["code"],"version")
+        self.protocol={"wire":3,"capabilities":{"receipts":True}}
+        self.assertEqual(self.cli("health")["version"],"0.5.9")
+        for bad in ({"wire":4},{"api":2},{"wire":True},{"capabilities":[]}):
+            self.protocol={"wire":3, **bad}
+            self.assertEqual(self.cli("health",code=6)["code"],"version")
 
     def test_wrong_version_or_redirect(self):
         self.version = "0.1.0"

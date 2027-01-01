@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import shutil
 import unicodedata
@@ -77,11 +78,29 @@ class Link:
                 "只连接指定的局域网或本地回环地址，端口范围为 1024 至 65535")
         require(1 <= timeout <= 1800, "超时须为 1 至 1800 秒")
         self.simulation = False
+        self.capabilities = {}
+        self.version = None
         self.timeout = timeout
         self.address = f"{self.host}:{self.port}"
 
     def call(self, operation: str, body: dict | None = None) -> dict:
+        feature = {"file/log-snapshot": "log_snapshot", "file/upload-status": "resumable_upload"}.get(operation)
+        if feature and self.version is not None:
+            require(self.capabilities.get(feature) is True,
+                    f"当前主机 {self.version} 未提供 {feature}，请升级主机程序", "version")
         result = self._request(operation, body)
+        if (result.get("receipt_recovered") and operation in ("build/switch", "build/use", "build/rollback")
+                and result.get("action") != "unchanged"):
+            snapshot = result.get("snapshot")
+            require(result.get("verified") is True and SNAPSHOT.fullmatch(str(snapshot)),
+                    "找回的切换回执不完整", "uncertain")
+            try:
+                verify = self._request("build/verify", {"snapshot": snapshot})
+            except Failure as exc:
+                raise Failure("uncertain", "已找回回执，但未能核实目标版本", {"snapshot": snapshot}) from exc
+            if (verify.get("verified") is not True or verify.get("snapshot") != snapshot
+                    or verify.get("title") != result.get("title")):
+                raise Failure("mismatch", "已找回回执，当前文件与该版本不符", {"snapshot": snapshot})
         if operation != "file/list" or not result.get("more") or (body and "offset" in body):
             return result
         tag = result.get("tag")
@@ -108,11 +127,14 @@ class Link:
         require(len(data) <= 530 * 1024, "请求正文过长")
         conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
         changing = operation in WRITES
+        headers = {"X-PSLink": "3", "Content-Type": "application/json",
+                   "Connection": "close", "Host": self.address}
+        key = None
+        if changing and operation not in ("file/part", "exit") and self.capabilities.get("receipts") is True:
+            key = secrets.token_hex(16)
+            headers["X-PSLink-Request"] = key
         try:
-            conn.request("POST", "/v1/" + operation, data, {
-                "X-PSLink": "3", "Content-Type": "application/json",
-                "Connection": "close", "Host": self.address,
-            })
+            conn.request("POST", "/v1/" + operation, data, headers)
             resp = conn.getresponse()
             require(resp.status == 200, f"PS5 Link 返回 HTTP {resp.status}", "service")
             raw = resp.read(LIMIT + 1)
@@ -121,6 +143,9 @@ class Link:
             require(isinstance(result, dict) and type(result.get("ok")) is bool, "主机响应格式错误", "service")
         except (OSError, ValueError, http.client.HTTPException, RecursionError, Failure) as exc:
             if changing:
+                conn.close()
+                if key:
+                    return self._receipt(operation, key)
                 raise Failure("uncertain", "未确认写入结果。请先回查，不要自动重试。") from exc
             if isinstance(exc, Failure):
                 raise
@@ -138,20 +163,55 @@ class Link:
             raise Failure("unreachable", message, {"reason": reason, "operation": operation}) from exc
         finally:
             conn.close()
+        return self._checked(result)
+
+    def _receipt(self, operation: str, key: str) -> dict:
+        # 仅读取原始回执，不重发写命令。主机串行处理，慢操作结束前可能要多等一次。
+        for attempt in range(2):
+            try:
+                reply = self._request("receipt", {"id": key, "operation": operation})
+            except Failure as exc:
+                if attempt == 0 and exc.data["code"] == "unreachable":
+                    time.sleep(0.2)
+                    continue
+                raise Failure("uncertain", "写入回执未找回，请核对目标，未重发写入",
+                              {"operation": operation, "receipt_error": exc.data["code"]}) from exc
+            result = reply.get("result")
+            require(reply.get("action") == "receipt" and reply.get("id") == key
+                    and reply.get("operation") == operation and isinstance(result, dict)
+                    and type(result.get("ok")) is bool, "写入回执不匹配，未重发写入", "uncertain")
+            result["receipt_recovered"] = True
+            return self._checked(result)
+
+    def _checked(self, result: dict) -> dict:
         if self.simulation:
             result["simulation"] = True
         if not result["ok"]:
-            safe = {k: result[k] for k in ("result", "backup", "safety_snapshot", "check_before_retry", "restored", "unverified", "removed", "rolled_back", "build_pending", "parent_restored", "parent_path", "parent_mode", "destination_parent_restored", "destination_parent_path", "destination_parent_mode", "autostart_removed", "order_backup", "simulation") if k in result}
+            fields = ("result", "backup", "safety_snapshot", "check_before_retry", "restored", "unverified",
+                      "removed", "rolled_back", "build_pending", "parent_restored", "parent_path", "parent_mode",
+                      "destination_parent_restored", "destination_parent_path", "destination_parent_mode",
+                      "autostart_removed", "order_backup", "simulation", "failed_path", "phase", "errno",
+                      "rollback_error", "receipt_recovered")
+            safe = {k: result[k] for k in fields if k in result}
             raise Failure(str(result.get("code", "service")), str(result.get("message", "请求失败")), safe)
         return result
 
     def health(self) -> dict:
         result = self.call("health")
+        version = result.get("version")
+        capabilities = result.get("capabilities", {})
+        legacy = version in ("0.5.2", "0.5.3") and "wire" not in result
+        negotiated = (type(result.get("wire")) is int and result["wire"] == 3
+                      and isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                      and isinstance(capabilities, dict))
         require(result.get("service") == "ps5-link" and type(result.get("api")) is int
                 and result["api"] == 1 and type(result.get("simulation", False)) is bool
                 and result.get("single_endpoint") is True
-                and result.get("port") == self.port and result.get("version") == "0.5.3",
-                "对端并非兼容的 PS5 Link v0.5.3", "version")
+                and result.get("port") == self.port and (legacy or negotiated),
+                "PS5 Link 服务标识或协议不兼容，需要 API 1、传输协议 3", "version")
+        self.version = version
+        self.capabilities = ({"log_snapshot": version == "0.5.3", "resumable_upload": version == "0.5.3"}
+                             if legacy else capabilities)
         self.simulation = result.get("simulation", False)
         return result
 
@@ -462,7 +522,7 @@ class Link:
         try:
             reply = self.call("file/part", params)
         except Failure as exc:
-            if exc.data["code"] != "uncertain":
+            if exc.data["code"] != "uncertain" or self.version == "0.5.2":
                 raise
             # 回执丢失时，先核对原任务和实际写入位置。绝不重试提交。
             status = self.call("file/upload-status")
@@ -496,7 +556,7 @@ class Link:
         upload = start.get("upload", "")
         require(isinstance(upload, str) and SNAPSHOT.fullmatch(upload) and start.get("chunk") == CHUNK,
                 "未取得有效的上传回执", "service")
-        offset = resumed = start.get("offset")
+        offset = resumed = start.get("offset", 0 if self.version == "0.5.2" else None)
         try:
             require(type(offset) is int and 0 <= offset <= size, "恢复位置无效", "mismatch")
             with file.open("rb") as stream:
@@ -846,7 +906,7 @@ def switch_build(client: Link, source: Path) -> dict:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.3")
+    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.4")
     p.add_argument("--ps5", default=os.environ.get("PS5_LINK"), metavar="IP:PORT")
     p.add_argument("--timeout", type=int, default=60)
     groups = p.add_subparsers(dest="group", required=True)

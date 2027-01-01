@@ -115,6 +115,12 @@ static J *dispatch(Request *r) {
         STR(result, "version", VERSION);
         NUM(result, "port", selected_port);
         NUM(result, "api", 1);
+        NUM(result, "wire", 3);
+        J *features = OBJ();
+        BOOL(features, "receipts", true);
+        BOOL(features, "resumable_upload", true);
+        BOOL(features, "log_snapshot", true);
+        PUT(result, "capabilities", features);
         BOOL(result, "single_endpoint", true);
         BOOL(result, "appearance_pending", appearance_pending());
         BOOL(result, "build_pending", build_pending());
@@ -166,6 +172,66 @@ static J *dispatch(Request *r) {
     return error_msg("route", "未定义的操作");
 }
 
+/* 串行处理请求。在发送前保留原回执，断线后只允许原来源按编号和操作名查询。 */
+typedef struct {
+    char id[33], path[72];
+    char *json;
+    uint32_t peer;
+    time_t created;
+} Receipt;
+static Receipt receipts[16];
+static size_t next_receipt;
+
+static Receipt *find_receipt(uint32_t peer, const char *id) {
+    time_t now = time(NULL);
+    for (size_t i = 0; i < COUNT(receipts); i++) {
+        Receipt *rec = receipts + i;
+        if (!*rec->id)
+            continue;
+        if (now < rec->created || now - rec->created > 300) {
+            free(rec->json);
+            *rec = (Receipt){0};
+        } else if (peer == rec->peer && IS(id, rec->id))
+            return rec;
+    }
+    return NULL;
+}
+
+static J *handle_operation(Request *r, const char *id) {
+    if (IS(r->path, API "receipt")) {
+        const char *key = strval(r->body, "id"), *op = strval(r->body, "operation");
+        Receipt *rec = find_receipt(r->peer, key);
+        if (*id || !rec || !rec->json || !IS(rec->path, op))
+            return error_msg("missing", "无匹配回执");
+        J *body = cJSON_Parse(rec->json);
+        if (!body)
+            return error_msg("io", "回执无法读取");
+        J *out = success("receipt");
+        STR(out, "operation", op);
+        STR(out, "id", key);
+        PUT(out, "result", body);
+        return out;
+    }
+    if (!*id)
+        return dispatch(r);
+    if (find_receipt(r->peer, id))
+        return error_msg("conflict", "请求编号已使用，请回查原回执");
+    if (strncmp(r->path, API, strlen(API)))
+        return error_msg("route", "请求路径无效");
+    J *result = dispatch(r);
+    Receipt *rec = &receipts[next_receipt++ % COUNT(receipts)];
+    free(rec->json);
+    *rec = (Receipt){.peer = r->peer, .created = time(NULL)};
+    strcpy(rec->id, id);
+    strcpy(rec->path, r->path + strlen(API));
+    rec->json = cJSON_PrintUnformatted(result);
+    if (rec->json && strlen(rec->json) > 65536) {
+        free(rec->json);
+        rec->json = NULL;
+    }
+    return result;
+}
+
 /* 每个连接仅处理一条有限大小的 JSON 请求，拒绝页面跨站请求和跳转。 */
 static bool handle(int client, uint32_t addr) {
     size_t total = 0, nhead = 0, method_len = 0, path_len = 0;
@@ -190,7 +256,7 @@ static bool handle(int client, uint32_t addr) {
     if (parsed <= 0 || !same(method, method_len, "POST") || path_len >= 72 || path_len < 5 || raw[0] != '/' ||
         minor != 1)
         goto end;
-    char path[72];
+    char path[72], request_id[33] = {0};
     memcpy(path, raw, path_len);
     path[path_len] = 0;
     if (strspn(path, "abcdefghijklmnopqrstuvwxyz0123456789-/") != path_len)
@@ -219,6 +285,13 @@ static bool handle(int client, uint32_t addr) {
             if (content || !same(v, vl, "application/json"))
                 goto end;
             content = true;
+        }
+        if (same(field, nl, "X-PSLink-Request")) {
+            if (*request_id || vl != 32)
+                goto end;
+            memcpy(request_id, v, 32);
+            if (strspn(request_id, "0123456789abcdef") != 32)
+                goto end;
         }
         if (same(field, nl, "X-PSLink")) {
             if (proto || !same(v, vl, "3"))
@@ -250,7 +323,7 @@ static bool handle(int client, uint32_t addr) {
         goto end;
     }
     Request request = {.path = path, .body = body, .peer = addr};
-    J *result = dispatch(&request);
+    J *result = handle_operation(&request, request_id);
     DROP(body);
     answer(client, 200, result ? result : error_msg("memory", "服务资源不足"));
     ok = true;
@@ -293,6 +366,8 @@ int serve(void) {
         close(fd);
     }
     close_upload();
+    for (size_t i = 0; i < COUNT(receipts); i++)
+        free(receipts[i].json);
     close(listener);
     return 0;
 }

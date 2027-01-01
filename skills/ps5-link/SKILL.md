@@ -7,7 +7,7 @@ description: 通过局域网 PS5 Link 管理 PS5 游戏、文件、日志、存�
 
 在本目录运行 `python -X utf8 scripts/ps5_link.py --ps5 IP:端口 命令`。Linux 用 `python3`。设置 `PS5_LINK` 后可省略地址。参数查子命令 `--help`。
 
-明确的操作直接执行并核对回执，无需二次确认或全局预检。`check` 用于诊断。`simulation` 表示模拟环境。`accepted` 只代表受理。超时或 `uncertain` 先回查，避免重复写入。只连接指定的 PS5 Link。
+明确的操作直接执行并核对回执，无需二次确认或全局预检。`check` 用于诊断。`simulation` 表示模拟环境。`accepted` 只代表受理。响应丢失时自动查回执。仍返回 `uncertain` 时核对目标，避免重复写入。只连接指定的 PS5 Link。
 
 ## 文件和日志
 
@@ -36,7 +36,7 @@ description: 通过局域网 PS5 Link 管理 PS5 游戏、文件、日志、存�
 
 ## 切换测试版本
 
-`build switch 清单.json` 切换，`build list` 查快照，`build verify|use|rollback 快照号` 校验、复用或回退，`build recover` 恢复中断的切换。
+`build switch 清单.json` 切换，`build list` 查快照，`build verify|use|rollback 快照号` 校验、复用或回退，`build recover` 恢复中断的切换。失败时检查 `failed_path`、`phase`、`errno` 和 `rolled_back`。
 
 ```json
 {"title":"PPSA12345","root":"data","label":"test","files":[{"local":"out/test.bin","path":"test.bin","mode":"0644"}]}

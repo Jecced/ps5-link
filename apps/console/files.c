@@ -129,13 +129,6 @@ void object_tag(const struct stat *st, char tag[65]) {
 }
 
 /* 先完整枚举、排序并绑定对象清单。只持有一个目录句柄，避免深目录耗尽栈或描述符。 */
-typedef struct {
-    char name[512], tag[65];
-    struct stat st;
-    mode_t wanted;
-    bool changed;
-} TreeItem;
-
 static int tree_order(const void *a, const void *b) {
     return strcmp(((const TreeItem *)a)->name, ((const TreeItem *)b)->name);
 }
@@ -404,17 +397,22 @@ static bool set_one(TreeItem *it, bool undo) {
         return false;
     }
     object_tag(&now, tag);
-    if ((undo ? (now.st_mode & 07777) != it->wanted : !IS(tag, it->tag)) ||
+    if ((undo ? (now.st_mode & 07777) != it->wanted || now.st_uid != it->st.st_uid ||
+                    now.st_gid != it->st.st_gid
+              : !IS(tag, it->tag)) ||
         (game_program(it->name) && !game_idle())) {
         if (fd >= 0)
             close(fd);
         return false;
     }
     int rc = fd >= 0 ? fchmod(fd, wanted) : fchmodat(AT_FDCWD, path, wanted, AT_SYMLINK_NOFOLLOW);
+    int saved = errno;
     if (fd >= 0)
         close(fd);
-    if (rc)
+    if (rc) {
+        errno = saved;
         return false;
+    }
     it->changed = !undo;
     return !lstat(path, &now) && same_object(&it->st, &now) && (now.st_mode & 07777) == wanted;
 }
@@ -1037,8 +1035,9 @@ static J *publish_upload(const char *path, bool replace) {
         return unconfirmed("新文件已复制，权限未核实，请用 file stat 回查");
     }
     if (replace && rename(candidate, path)) {
+        int err = errno;
         close(fd);
-        return error_msg("io", "无法原子替换，已保留备份");
+        return file_failure(error_msg("io", "无法原子替换，已保留备份"), transfer.name, "rename", err);
     }
     char hash[65];
     uint64_t size;
@@ -1115,8 +1114,11 @@ static J *commit(void) {
         return error_msg("space", "工作区需要额外的复制空间");
     }
     if (!copy_verify(transfer.stage, path, transfer.expected)) {
+        int err = errno;
+        J *out = file_failure(error_msg("io", "目标存在或独占复制回读失败，先核对目标文件"), transfer.name,
+                              "copy", err);
         close_upload();
-        return error_msg("io", "目标存在或独占复制回读失败，先核对目标文件");
+        return out;
     }
     J *out = publish_upload(path, false);
     if (unlink(transfer.stage)) {
@@ -1126,8 +1128,40 @@ static J *commit(void) {
     memset(&transfer, 0, sizeof(transfer));
     return out;
 }
-/* 只在本次请求内调整直接父目录的属主权限，结束时按对象身份恢复。 */
-static J *prepare_parent(TreeItem *parent, const char *name, mode_t add, const struct stat *expected) {
+J *file_failure(J *out, const char *path, const char *phase, int err) {
+    STR(out, "failed_path", path);
+    STR(out, "phase", phase);
+    if (err)
+        NUM(out, "errno", err);
+    return out;
+}
+
+/* 依据实际身份选择权限位，不改变目录属主或无关的访问位。 */
+static mode_t parent_bits(const struct stat *st, mode_t owner_bits) {
+    if (st->st_uid == geteuid())
+        return owner_bits;
+    if (st->st_gid == getegid())
+        return owner_bits >> 3;
+    int n = getgroups(0, NULL);
+    if (n > 0) {
+        gid_t *groups = calloc((size_t)n, sizeof(*groups));
+        if (!groups)
+            return 0;
+        int got = getgroups(n, groups);
+        for (int i = 0; i < got; i++)
+            if (groups[i] == st->st_gid) {
+                free(groups);
+                return owner_bits >> 3;
+            }
+        free(groups);
+        if (got < 0)
+            return 0;
+    }
+    return n < 0 ? 0 : owner_bits >> 6;
+}
+
+/* 仅处理本次写入的直接父目录。结束时核对原对象并恢复。 */
+J *prepare_parent(TreeItem *parent, const char *name, mode_t add, const struct stat *expected) {
     if (*name != '/')
         return NULL;
     const char *leaf = strrchr(name, '/');
@@ -1142,20 +1176,27 @@ static J *prepare_parent(TreeItem *parent, const char *name, mode_t add, const s
     if (container_dir(parent->name))
         return NULL;
     mode_t old = parent->st.st_mode & 07777;
-    if ((old & add) != add && !(old & 07000) && parent->st.st_uid == geteuid()) {
+    add = parent_bits(&parent->st, add);
+    if ((old & add) != add && !(old & 07000)) {
         object_tag(&parent->st, parent->tag);
         parent->wanted = old | add;
-        if (!set_one(parent, false))
-            return error_msg("io", "无法临时设置游戏目录的属主权限");
+        errno = 0;
+        if (!set_one(parent, false)) {
+            int err = errno;
+            return file_failure(error_msg("io", "无法临时设置父目录权限"), name, "prepare_parent", err);
+        }
     }
     return NULL;
 }
-static J *finish_parent(TreeItem *parent, J *result, bool destination) {
+J *finish_parent(TreeItem *parent, J *result, bool destination) {
     if (!parent->changed)
         return result;
+    errno = 0;
     bool restored = set_one(parent, true);
     if (!restored) {
-        J *failure = unconfirmed("父目录权限恢复未核实，请核对目录及文件状态");
+        int err = errno;
+        J *failure = file_failure(unconfirmed("父目录权限恢复未核实，请核对目录及文件状态"), parent->name,
+                                  "restore_parent", err);
         if (*strval(result, "backup"))
             STR(failure, "backup", strval(result, "backup"));
         if (ITEM(result, "destination_parent_restored")) {
