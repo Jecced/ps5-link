@@ -83,7 +83,7 @@ class FullFlow(unittest.TestCase):
                 path.unlink()
 
     def test_01_health_and_game(self):
-        self.assertEqual(self.call("health")["version"], "0.5.1")
+        self.assertEqual(self.call("health")["version"], "0.5.2")
         services = self.call("services")
         self.assertTrue(services["payload_manager"] and services["game_library"])
         self.assertEqual([x["title"] for x in self.call("game", "list")["games"]], [TITLE])
@@ -423,7 +423,7 @@ class FullFlow(unittest.TestCase):
         for name in ("../peers.txt", "config/sub/test.ini", "config/link.txt", "config//test.ini",
                      "config/./test.ini", "config/../test.ini"):
             self.rejected("file/info", {"name": path + "/" + name}, "input")
-        for name in ("/user", "/data", "/data/ps5-link", path + "/config/sub"):
+        for name in ("/user", "/data/ps5-link", "/data/pldmgr", path + "/config/sub"):
             self.rejected("file/list", {"path": name}, "input")
         self.rejected("file/begin", {"name": path + "/config/sub/new.ini", "sha256": "a"*64, "bytes": 0}, "input")
 
@@ -574,8 +574,10 @@ class FullFlow(unittest.TestCase):
         (top/"f").chmod(0o600)
         for i in range(2047):
             (top/str(i)).touch()
-        self.rejected("file/chmod",{"name":path,"mode":"0755","recursive":True},"limit")
-        self.assertEqual(top.stat().st_mode & 0o777,0o700)
+        result = self.call(*args)
+        self.assertEqual((result["files"], result["directories"]), (2048,1))
+        self.assertEqual(top.stat().st_mode & 0o777,0o755)
+        self.assertEqual((top/"2046").stat().st_mode & 0o777,0o755)
 
     def test_06k_move_and_delete(self):
         name = "transfer034.txt"
@@ -978,6 +980,46 @@ class FullFlow(unittest.TestCase):
                 export_zip(self.client,args)
         self.assertEqual(raised.exception.data["code"],"stale")
         self.assertEqual(set(base.iterdir()),before)
+
+    def test_10_custom_data(self):
+        root = "/data/savagewind"
+        folder = self.fixture.base / root[1:]
+        (folder / "logs").mkdir(parents=True)
+        (folder / "logs/run.log").write_bytes(b"ready\n")
+        (folder / "benchmark/save").mkdir(parents=True)
+        self.assertIn("savagewind", self.call("file","list","/data")["directories"])
+        self.assertEqual(self.call("game","log","run.log","--dir",root)["lines"], ["ready"])
+        self.assertTrue(self.call("game","follow","run.log","--dir",root)["cursor"])
+        self.assertEqual(self.call("game","data","--dir",root)["roots"][0]["path"], root)
+        sample = self.fixture.base / "temp-test"
+        sample.write_bytes(b"test")
+        name = root + "/benchmark.txt"
+        self.assertTrue(self.call("file","put",name,sample,"--new-only")["verified"])
+        self.call("file","put",name,sample,"--new-only",code=4)
+        self.assertEqual((folder/"benchmark.txt").read_bytes(),b"test")
+        self.assertTrue(self.call("file","delete",name)["verified"])
+        self.assertTrue((folder / "benchmark/save").exists())
+        self.assertTrue(self.call("file","export",root,self.fixture.base/"custom.zip")["verified"])
+        for invalid in ("/data/ps5-link", "/data/pldmgr", "/mnt/usb0/..", "/data/../user"):
+            self.rejected("file/list", {"path":invalid}, "input")
+        usb = self.fixture.base / "mnt/usb0/测试目录"
+        usb.mkdir(parents=True)
+        (usb/"hello").write_bytes(b"test")
+        self.assertEqual(self.call("file","info","/mnt/usb0/测试目录/hello")["bytes"],4)
+
+    def test_10_many_items(self):
+        folder = self.fixture.base / "data/测试 空格"
+        folder.mkdir()
+        for i in range(2050):
+            (folder / str(i)).touch()
+        name = "/data/" + folder.name
+        self.assertEqual(len(self.call("file","list",name)["files"]),2050)
+        page = self.client._request("file/list",{"path":name})
+        self.assertTrue(page["more"])
+        (folder/"new").touch()
+        self.rejected("file/list",{"path":name,"offset":1024,"tag":page["tag"]},"stale")
+        self.assertEqual(self.call("file","chmod",name,"0700","-R","--file-mode","0600")["files"],2051)
+        self.assertEqual(self.call("file","delete",name,"-R")["removed"],2052)
 
     def test_10_export_pages(self):
         folder = self.fixture.base/"data/PPSA79125"

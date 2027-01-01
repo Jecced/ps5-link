@@ -22,7 +22,7 @@ static bool amount(J *body, const char *key, uint64_t *value) {
     return true;
 }
 
-/* 绝对路径只描述按标题分隔的普通游戏数据。逐层检查，禁止链接和路径归一化。 */
+/* 按实际目录逐层检查普通数据路径，不从目录名推断游戏编号。 */
 static bool path_part(const char *s) {
     if (!*s || IS(s, ".") || IS(s, "..") || strlen(s) > 255 || strpbrk(s, "/\\"))
         return false;
@@ -34,30 +34,52 @@ static bool path_part(const char *s) {
 static bool game_program(const char *name) {
     return *name == '/' && !strcasecmp(strrchr(name, '/') + 1, "eboot.bin");
 }
+/* 存储卷根可浏览。服务状态和管理器配置仍由各自接口维护。 */
+static bool volume_root(const char *name) {
+    if (IS(name, "/data"))
+        return true;
+    if (strncmp(name, "/mnt/usb", 8))
+        return false;
+    const char *number = name + 8;
+    return *number && strspn(number, "0123456789") == strlen(number);
+}
+static bool container_dir(const char *name) {
+    return volume_root(name) || IS(name, "/data/homebrew") || IS(name, "/data/games");
+}
 bool game_path(char out[512], const char *name, bool directory) {
-    if (strncmp(name, "/data/", 6) || strlen(name) >= 510 || !safe_dir(DATA))
+    if (*name != '/' || strlen(name) >= 510)
         return false;
     char parts[512];
-    strcpy(parts, name + 6);
-    char *rest = parts, *id = strsep(&rest, "/");
-    strcpy(out, DATA);
-    if (IS(id, "homebrew") || IS(id, "games")) {
-        strcat(out, "/");
-        strcat(out, id);
-        if (!safe_dir(out) || !rest)
+    strcpy(parts, name + 1);
+    char *rest = parts;
+#ifdef PSL_TEST
+    strcpy(out, ".");
+#else
+    out[0] = 0;
+#endif
+    const char *part = strsep(&rest, "/");
+    if (IS(part, "mnt")) {
+        if (!rest)
             return false;
-        id = strsep(&rest, "/");
-    }
-    if (!is_title(id))
+        strcat(out, "/mnt");
+        if (!safe_dir(out))
+            return false;
+        part = strsep(&rest, "/");
+        char mount[512];
+        if (!path_format(mount, sizeof(mount), "/mnt/%s", part) || !volume_root(mount))
+            return false;
+    } else if (!IS(part, "data"))
         return false;
     strcat(out, "/");
-    strcat(out, id);
+    strcat(out, part);
     if (!safe_dir(out))
         return false;
+    bool top = IS(part, "data");
     while (rest) {
-        const char *part = strsep(&rest, "/");
-        if (!path_part(part))
+        part = strsep(&rest, "/");
+        if (!path_part(part) || (top && (!strcasecmp(part, "ps5-link") || !strcasecmp(part, "pldmgr"))))
             return false;
+        top = false;
         strcat(out, "/");
         strcat(out, part);
         if (!rest && !directory) {
@@ -106,7 +128,6 @@ void object_tag(const struct stat *st, char tag[65]) {
 }
 
 /* 先完整枚举、排序并绑定对象清单。只持有一个目录句柄，避免深目录耗尽栈或描述符。 */
-#define MAX_TREE_ITEMS 2048
 typedef struct {
     char name[512], tag[65];
     struct stat st;
@@ -125,7 +146,9 @@ static bool resolve_item(const char *name, char path[512], struct stat *st) {
     return (dir || path_for(path, name)) && !lstat(path, st) &&
            (dir ? S_ISDIR(st->st_mode) : S_ISREG(st->st_mode) && st->st_nlink == 1);
 }
-static J *collect_tree(TreeItem *items, int *count, int capacity) {
+static J *collect_tree(TreeItem **buffer, int *count, bool recursive) {
+    TreeItem *items = *buffer;
+    int capacity = 1;
     for (int i = 0; i < *count; i++) {
         if (!S_ISDIR(items[i].st.st_mode))
             continue;
@@ -148,13 +171,24 @@ static J *collect_tree(TreeItem *items, int *count, int capacity) {
             const char *leaf = entry->d_name;
             if (IS(leaf, ".") || IS(leaf, ".."))
                 continue;
-            if (*count >= capacity) {
+            if (!recursive) {
                 closedir(d);
-                if (capacity == 1)
-                    return error_msg("conflict", "目录非空，递归删除需明确指定 --recursive");
-                return error_msg("limit", "单次最多 2048 项，请选择更小的子目录");
+                return error_msg("conflict", "目录非空，递归删除请用 --recursive");
+            }
+            if (*count >= capacity) {
+                int grow = capacity < INT_MAX / 2 ? capacity * 2 : INT_MAX;
+                TreeItem *next = grow > capacity && (size_t)grow <= SIZE_MAX / sizeof(*items)
+                                     ? realloc(items, (size_t)grow * sizeof(*items))
+                                     : NULL;
+                if (!next) {
+                    closedir(d);
+                    return error_msg("memory", "无法完整分配目录清单，未执行");
+                }
+                *buffer = items = next;
+                capacity = grow;
             }
             TreeItem *next = items + *count;
+            *next = (TreeItem){0};
             if (!path_part(leaf) ||
                 !path_format(next->name, sizeof(next->name), "%s/%s", items[i].name, leaf) ||
                 !resolve_item(next->name, path, &next->st) || next->st.st_dev != items[0].st.st_dev) {
@@ -170,6 +204,8 @@ static J *collect_tree(TreeItem *items, int *count, int capacity) {
 
 /* 删除和移动只接受具体对象，不能把标题根目录本身当成普通目录处理。 */
 static bool title_root(const char *name) {
+    if (container_dir(name))
+        return true;
     if (strncmp(name, "/data/", 6))
         return false;
     const char *id = name + 6;
@@ -280,7 +316,8 @@ static J *move_item(TreeItem *item, const char *to, const struct stat *parent, i
     BOOL(out, "verified", true);
     return out;
 }
-static J *path_change(Request *r, TreeItem *items, bool moving, bool tree) {
+static J *path_change(Request *r, TreeItem **buffer, bool moving, bool tree) {
+    TreeItem *items = *buffer;
     const char *name = items->name, *to = strval(r->body, "destination");
     bool folder = S_ISDIR(items->st.st_mode);
     int count = 1, dirs = 0;
@@ -297,7 +334,8 @@ static J *path_change(Request *r, TreeItem *items, bool moving, bool tree) {
             return error_msg("conflict", "不支持跨卷移动，源对象未改动");
     }
     if (folder) {
-        J *failure = collect_tree(items, &count, moving || tree ? MAX_TREE_ITEMS : 1);
+        J *failure = collect_tree(buffer, &count, moving || tree);
+        items = *buffer;
         if (failure)
             return failure;
     }
@@ -337,14 +375,13 @@ static J *change_path(Request *r) {
     struct stat st;
     if (title_root(name) || !resolve_item(name, path, &st) || (flag && (moving || !cJSON_IsBool(flag))) ||
         (TRUEVAL(flag) && !S_ISDIR(st.st_mode)))
-        return error_msg("input", "需要可访问的工作区文件或游戏目录内的具体项目，不能操作整个标题根目录");
-    int capacity = S_ISDIR(st.st_mode) && (moving || TRUEVAL(flag)) ? MAX_TREE_ITEMS : 1;
-    TreeItem *items = calloc(capacity, sizeof(TreeItem));
+        return error_msg("input", "需要可访问的工作区文件或数据目录内的具体项目，不能操作整个卷或标题根目录");
+    TreeItem *items = calloc(1, sizeof(TreeItem));
     if (!items)
         return error_msg("memory", "操作清单分配失败");
     strcpy(items->name, name);
     items->st = st;
-    J *out = path_change(r, items, moving, TRUEVAL(flag));
+    J *out = path_change(r, &items, moving, TRUEVAL(flag));
     free(items);
     return out;
 }
@@ -381,10 +418,12 @@ static bool set_one(TreeItem *it, bool undo) {
     return !lstat(path, &now) && same_object(&it->st, &now) && (now.st_mode & 07777) == wanted;
 }
 
-static J *mode_batch(TreeItem *items, bool tree, mode_t mode, mode_t files) {
+static J *mode_batch(TreeItem **buffer, bool tree, mode_t mode, mode_t files) {
+    TreeItem *items = *buffer;
     int count = 1, dirs = 0, changes = 0, new_exec = 0, public_write = 0;
     if (tree) {
-        J *failure = collect_tree(items, &count, MAX_TREE_ITEMS);
+        J *failure = collect_tree(buffer, &count, true);
+        items = *buffer;
         if (failure)
             return failure;
     }
@@ -451,25 +490,27 @@ static J *permissions(Request *r) {
     char path[512];
     struct stat st;
     if (!resolve_item(name, path, &st))
-        return error_msg("input", "目标不存在、无法访问或不在游戏目录范围");
+        return error_msg("input", "目标不存在、无法访问或不属于普通数据");
     if (IS(r->path, API "file/stat")) {
         J *info = success("file/stat");
         perm_fields(info, name, &st);
         return info;
     }
+    if (container_dir(name))
+        return error_msg("input", "请选择具体的数据目录或普通文件");
     const char *raw = strval(r->body, "mode"), *file_mode = strval(r->body, "file_mode");
     J *flag = ITEM(r->body, "recursive");
     bool tree = TRUEVAL(flag);
     if (!valid_mode(raw) || (flag && !cJSON_IsBool(flag)) || (tree && !S_ISDIR(st.st_mode)) ||
         (ITEM(r->body, "file_mode") && (!tree || !valid_mode(file_mode))))
         return error_msg("input", "需要 0000 至 0777 的八进制权限，只有目录支持递归");
-    TreeItem *items = calloc(tree ? MAX_TREE_ITEMS : 1, sizeof(TreeItem));
+    TreeItem *items = calloc(1, sizeof(TreeItem));
     if (!items)
         return error_msg("memory", "权限清单分配失败");
     strcpy(items->name, name);
     items->st = st;
     mode_t mode = (mode_t)strtoul(raw, NULL, 8);
-    J *out = mode_batch(items, tree, mode, *file_mode ? (mode_t)strtoul(file_mode, NULL, 8) : mode);
+    J *out = mode_batch(&items, tree, mode, *file_mode ? (mode_t)strtoul(file_mode, NULL, 8) : mode);
     free(items);
     return out;
 }
@@ -513,8 +554,8 @@ static J *export_list(Request *r) {
     char path[512], tag[65], end[65];
     uint64_t offset;
     struct stat top;
-    if (!amount(r->body, "offset", &offset) || !game_path(path, folder, true) || lstat(path, &top) ||
-        !S_ISDIR(top.st_mode))
+    if (container_dir(folder) || !amount(r->body, "offset", &offset) || !game_path(path, folder, true) ||
+        lstat(path, &top) || !S_ISDIR(top.st_mode))
         return error_msg("input", "无效的导出目录或位置");
     object_tag(&top, tag);
     if (offset && !IS(strval(r->body, "tag"), tag))
@@ -574,19 +615,34 @@ static J *export_list(Request *r) {
     return out;
 }
 
-static J *list_dir(const char *name) {
+static J *list_dir(const char *name, J *body) {
     char root[512] = ROOT;
     bool external = *name != 0;
     if (external && !game_path(root, name, true))
-        return error_msg("input", "目录不存在、含链接或不在游戏普通数据范围");
+        return error_msg("input", "目录不存在、含链接或不属于普通数据");
+    struct stat st_root;
+    char tag[65], end[65];
+    uint64_t offset = 0;
+    if (ITEM(body, "offset") && !amount(body, "offset", &offset))
+        return error_msg("input", "无效的列表位置");
+    if (lstat(root, &st_root) || !S_ISDIR(st_root.st_mode))
+        return error_msg("io", "无法识别目录");
+    object_tag(&st_root, tag);
+    if (offset && !IS(strval(body, "tag"), tag))
+        return error_msg("stale", "列表翻页时目录已变化");
     DIR *dir = opendir(root);
     if (!dir)
         return error_msg("io",
                          errno == EACCES || errno == EPERM ? "主机拒绝列出目录，请核对权限" : "目录不可读");
     J *out = success("file/list"), *items = ARR(), *dirs = ARR(), *modes = OBJ();
     struct dirent *entry;
-    size_t count = 0;
-    while ((entry = readdir(dir))) {
+    uint64_t count = 0;
+    bool more = false;
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry)
+            break;
         char path[512], full[512];
         const char *leaf = entry->d_name;
         off_t n = 0;
@@ -596,13 +652,11 @@ static J *list_dir(const char *name) {
         bool sub = external && game_path(path, full, true);
         if (!sub && (!path_for(path, external ? full : leaf) || !regular_file(path, &n)))
             continue;
-        if (++count > 1024) {
-            closedir(dir);
-            DROP(items);
-            DROP(dirs);
-            DROP(modes);
-            DROP(out);
-            return error_msg("limit", "目录条目过多");
+        if (++count <= offset)
+            continue;
+        if (count - offset > 1024) {
+            more = true;
+            break;
         }
         if (sub) {
             struct stat st;
@@ -616,7 +670,19 @@ static J *list_dir(const char *name) {
         NUM(file, "bytes", (double)n);
         ADD(items, file);
     }
+    bool complete = (more || !errno) && count >= offset;
     closedir(dir);
+    if (!complete || lstat(root, &st_root) || (object_tag(&st_root, end), !IS(tag, end))) {
+        DROP(items);
+        DROP(dirs);
+        DROP(modes);
+        DROP(out);
+        return error_msg("stale", "目录读取中断或内容已变化");
+    }
+    if (more || offset) {
+        STR(out, "tag", tag);
+        BOOL(out, "more", more);
+    }
     PUT(out, "files", items);
     if (external) {
         STR(out, "path", name);
@@ -996,6 +1062,8 @@ static J *prepare_parent(TreeItem *parent, const char *name, mode_t add, const s
         return error_msg("input", "游戏父目录无效");
     if (expected && !same_object(&parent->st, expected))
         return error_msg("conflict", "上传期间父目录已替换，未写入");
+    if (container_dir(parent->name))
+        return NULL;
     mode_t old = parent->st.st_mode & 07777;
     if ((old & add) != add && !(old & 07000) && parent->st.st_uid == geteuid()) {
         object_tag(&parent->st, parent->tag);
@@ -1094,7 +1162,7 @@ J *file_api(Request *r) {
         if (ITEM(r->body, "path") && !*dir)
             return error_msg("input", "目录参数无效");
         if (state || *dir)
-            return list_dir(dir);
+            return list_dir(dir, r->body);
         J *out = success("file/list");
         PUT(out, "files", ARR());
         return out;
@@ -1118,7 +1186,7 @@ J *file_api(Request *r) {
     char path[512];
     const char *name = strval(r->body, "name");
     if (!path_for(path, name))
-        return error_msg("input", "请提供工作区文件名或有效的普通游戏数据路径");
+        return error_msg("input", "请提供工作区文件名或有效的普通数据绝对路径");
     if (IS(r->path, API "file/read-log"))
         return log_chunk(r, path);
     if (IS(r->path, API "file/info"))

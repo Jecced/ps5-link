@@ -1,8 +1,8 @@
 # PS5 Link
 
-PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.1 由 PS5 上的一个应用和一份跨平台 Skill 组成。Windows 和 P330 使用相同的三个文件，只需要给 AI 一个 `IP:端口`。不需要 PS5Upload、额外的桌面客户端、常驻代理或 MCP 服务。
+PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.2 由 PS5 上的一个应用和一份跨平台 Skill 组成。Windows 和 P330 使用相同的三个文件，只需要给 AI 一个 `IP:端口`。不需要 PS5Upload、额外的桌面客户端、常驻代理或 MCP 服务。
 
-> **v0.5.1 的变更命令立即执行。** 主机程序与 Skill 必须同步更新。普通游戏数据上传遇到同名文件会自动备份并替换。只想新建时请加 `--new-only`。见[本版验证记录](docs/verification-v0.5.1.md)和[上版真机记录](docs/verification-v0.5.0.md)。
+> **v0.5.2 的变更命令立即执行。** 主机程序与 Skill 必须同步更新。普通游戏数据上传遇到同名文件会自动备份并替换。只想新建时请加 `--new-only`。见[本版验证记录](docs/verification-v0.5.2.md)和[上版真机记录](docs/verification-v0.5.1.md)。
 
 ## 运行条件
 
@@ -13,7 +13,7 @@ PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.1 由 PS5 上的一个
 
 ## 第一次使用
 
-把 `PS5-Link-Skill-v0.5.1.zip` 中的 `ps5-link` 整个目录放入 AI 已使用的技能目录。仓库内对应 [skills/ps5-link](skills/ps5-link/SKILL.md)。主机程序和开发工具都不需要复制到电脑的技能目录。
+把 `PS5-Link-Skill-v0.5.2.zip` 中的 `ps5-link` 整个目录放入 AI 已使用的技能目录。仓库内对应 [skills/ps5-link](skills/ps5-link/SKILL.md)。主机程序和开发工具都不需要复制到电脑的技能目录。
 
 ```text
 ps5-link/
@@ -60,6 +60,10 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 
 `game export 标题 新文件.zip` 将标题下可访问的普通游戏数据目录按原结构导出，可用 `--root` 选择单个位置。该范围不含系统安装区。用 `save backups --title 标题` 查询已有快照，再用 `save export 快照编号 新文件.zip` 单独导出存档。两个命令都在当前电脑写入文件，校验后发布，不覆盖已有 ZIP。见 [导出说明](skills/ps5-link/SKILL.md#导出游戏目录和存档到电脑)。
 
+## 自定义数据目录
+
+可直接用 `file list /data/savagewind` 浏览，`game logs --dir /data/savagewind` 查日志，`file export /data/savagewind 本地新文件.zip` 导出。支持普通数据目录和已挂载的 `/mnt/usb数字` 存储，目录名不限标题格式。无需切换服务。目录列表自动分页，递归清单按实际条目分配。
+
 ## 直接执行常用操作
 
 `check` 用于综合诊断，可直接执行单项命令。`game close 标题` 自动核对当前实例。`save recover` 自动读取中断还原的保护记录。`appearance restore 标题` 自动选择该标题的中断记录或唯一备份。`payload enable` 支持调整已有启动项，`payload uninstall` 一并清理该普通应用的自启动项。
@@ -76,7 +80,7 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 
 ## 文件和目录权限
 
-`file stat 路径` 查看权限，`file chmod 路径 0755` 只改指定项。需要递归时，用 `file chmod 目录 0755 -R --file-mode 0644` 分别设置目录和文件。省略文件模式时全部使用同一模式。单次最多 2048 项。
+`file stat 路径` 查看权限，`file chmod 路径 0755` 只改指定项。需要递归时，用 `file chmod 目录 0755 -R --file-mode 0644` 分别设置目录和文件。省略文件模式时全部使用同一模式。递归时先完整枚举再执行。
 
 ## 反复编译测试
 
@@ -86,7 +90,7 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 
 ## 游戏日志和配置
 
-同一地址下，依次执行 `game data`、`game logs`、`game log 文件名 --lines 40`。默认使用运行中的游戏，另可指定 `--title ID`。用 `file get 绝对路径 本地新文件` 读配置。写入普通游戏数据用 `file put 绝对路径 本地文件`。范围和恢复流程见 [Skill](skills/ps5-link/SKILL.md)。
+同一地址下，依次执行 `game data`、`game logs`、`game log 文件名 --lines 40`。默认使用运行中的游戏，也可指定 `--title ID` 或 `--dir 数据目录`。用 `file get 绝对路径 本地新文件` 读配置。写入普通游戏数据用 `file put 绝对路径 本地文件`。范围和恢复流程见 [Skill](skills/ps5-link/SKILL.md)。
 
 ## 当前界面
 
@@ -108,4 +112,4 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 
 ## 开发与验证
 
-参见[架构和构建](docs/design.md)、[测试矩阵](docs/verification-v0.5.1.md)和[贡献流程](CONTRIBUTING.md)。源仓库的 `docs/v0.1.0.md` 保留了旧版 Rust 文件工具说明。v0.5.1 的 Skill 不依赖该工具。
+参见[架构和构建](docs/design.md)、[测试矩阵](docs/verification-v0.5.2.md)和[贡献流程](CONTRIBUTING.md)。源仓库的 `docs/v0.1.0.md` 保留了旧版 Rust 文件工具说明。v0.5.2 的 Skill 不依赖该工具。

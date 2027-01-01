@@ -81,6 +81,29 @@ class Link:
         self.address = f"{self.host}:{self.port}"
 
     def call(self, operation: str, body: dict | None = None) -> dict:
+        result = self._request(operation, body)
+        if operation != "file/list" or not result.get("more") or (body and "offset" in body):
+            return result
+        tag = result.get("tag")
+        require(isinstance(tag, str) and HASH.fullmatch(tag), "缺少目录标记", "service")
+        page = result
+        offset = 0
+        while page.get("more"):
+            require(len(page["files"]) + len(page.get("directories", [])) == 1024,
+                    "目录分页长度错误", "service")
+            offset += 1024
+            page = self._request(operation, {**(body or {}), "tag": tag, "offset": offset})
+            require(page.get("tag") == tag and page.get("path") == result.get("path")
+                    and type(page.get("more")) is bool, "目录分页不一致", "stale")
+            result["files"].extend(page["files"])
+            if "directories" in result:
+                result["directories"].extend(page["directories"])
+                result["directory_modes"].update(page["directory_modes"])
+        result.pop("more")
+        result.pop("tag")
+        return result
+
+    def _request(self, operation: str, body: dict | None = None) -> dict:
         data = canonical(body or {})
         require(len(data) <= 530 * 1024, "请求正文过长")
         conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
@@ -127,8 +150,8 @@ class Link:
         require(result.get("service") == "ps5-link" and type(result.get("api")) is int
                 and result["api"] == 1 and type(result.get("simulation", False)) is bool
                 and result.get("single_endpoint") is True
-                and result.get("port") == self.port and result.get("version") == "0.5.1",
-                "对端并非兼容的 PS5 Link v0.5.1", "version")
+                and result.get("port") == self.port and result.get("version") == "0.5.2",
+                "对端并非兼容的 PS5 Link v0.5.2", "version")
         self.simulation = result.get("simulation", False)
         return result
 
@@ -365,19 +388,22 @@ class Link:
                 "lines": rows[-lines:]}
 
     def game_files(self, title: str | None, action: str, name: str = "", lines: int = 80,
-                   cursor: str | None = None, seconds: int = 0) -> dict:
-        if not title:
-            title = self.game_status()["title"]
-        require(TITLE.fullmatch(title), "没有可识别的运行中游戏，请指定 --title")
+                   cursor: str | None = None, seconds: int = 0, directory: str | None = None) -> dict:
+        if directory is None:
+            if not title:
+                title = self.game_status()["title"]
+            require(TITLE.fullmatch(title), "没有可识别的运行中游戏，请指定 --title 或 --dir")
+            search = [f"{base}/{title}" for base in EXPORT_ROOTS.values()]
+        else:
+            search = [directory]
         roots = []
         logs = []
         candidates = []
-        for base in ("/data/homebrew", "/data/games", "/data"):
-            root = f"{base}/{title}"
+        for root in search:
             try:
                 listing = self.call("file/list", {"path": root})
             except Failure as exc:
-                if exc.data["code"] == "input":
+                if directory is None and exc.data["code"] == "input":
                     continue
                 raise
             roots.append(listing)
@@ -503,11 +529,26 @@ def export_name(value: str) -> str:
     return value
 
 
-def game_inventory(client: Link, title: str, root: str) -> dict:
+def data_directory(value: str) -> str:
+    value = value.rstrip("/")
+    if not value.startswith("/") or any(p in ("", ".", "..") for p in value[1:].split("/")):
+        raise argparse.ArgumentTypeError("请指定完整的数据目录绝对路径")
+    return value
+
+
+def game_inventory(client: Link, title: str | None, root: str) -> dict:
+    if title is None:
+        for part in root[1:].split("/"):
+            export_name(part)
+        return directory_inventory(client, [root])
+
     roots = client.call("file/export-roots", {"title": title, "root": root})["roots"]
     require(isinstance(roots, list) and roots and len(set(roots)) == len(roots)
             and all(k in EXPORT_ROOTS and root in (k, "all") for k in roots), "导出范围异常", "service")
-    folders = [f"{EXPORT_ROOTS[k]}/{title}" for k in roots]
+    return directory_inventory(client, [f"{EXPORT_ROOTS[k]}/{title}" for k in roots])
+
+
+def directory_inventory(client: Link, folders: list[str]) -> dict:
     tree = {}
     for folder in folders:
         offset, tag = 0, ""
@@ -756,7 +797,7 @@ def switch_build(client: Link, source: Path) -> dict:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.1")
+    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.2")
     p.add_argument("--ps5", default=os.environ.get("PS5_LINK"), metavar="IP:PORT")
     p.add_argument("--timeout", type=int, default=60)
     groups = p.add_subparsers(dest="group", required=True)
@@ -773,6 +814,10 @@ def parser() -> argparse.ArgumentParser:
     export.add_argument("title", type=title)
     export.add_argument("output", type=Path)
     export.add_argument("--root", choices=("all", *EXPORT_ROOTS), default="all")
+    export = files.add_parser("export", help="按绝对路径导出目录到本地 ZIP")
+    export.add_argument("root", type=data_directory)
+    export.add_argument("output", type=Path)
+    export.set_defaults(title=None)
     export = save.add_parser("export", help="导出已校验的存档快照到本地 ZIP")
     export.add_argument("snapshot", type=parsed(SNAPSHOT, "需要 32 位存档快照编号"))
     export.add_argument("output", type=Path)
@@ -784,11 +829,16 @@ def parser() -> argparse.ArgumentParser:
     for action in ("verify", "use", "rollback"):
         cmd = build.add_parser(action)
         cmd.add_argument("snapshot", type=parsed(SNAPSHOT, "需要 32 位版本编号"))
+    def game_source(cmd):
+        source = cmd.add_mutually_exclusive_group()
+        source.add_argument("--title", type=title)
+        source.add_argument("--dir", type=data_directory, help="直接使用数据目录，不查询当前游戏")
+
     for group in (game, files):
         cmd = group.add_parser("follow", help="按游标连续读取轮转日志")
         cmd.add_argument("name")
         if group is game:
-            cmd.add_argument("--title", type=title)
+            game_source(cmd)
         cmd.add_argument("--cursor")
         cmd.add_argument("--lines", type=int, default=80)
         cmd.add_argument("--seconds", type=int, default=0)
@@ -849,7 +899,7 @@ def parser() -> argparse.ArgumentParser:
         cmd.add_argument("snapshot", nargs="?" if action == "recover" else None, type=parsed(SNAPSHOT, "无效快照编号"))
     for action in ("data", "logs", "log"):
         cmd = game.add_parser(action)
-        cmd.add_argument("--title", type=title)
+        game_source(cmd)
         if action == "log":
             cmd.add_argument("name")
             cmd.add_argument("--lines", type=int, default=80)
@@ -1000,7 +1050,7 @@ def run(args: argparse.Namespace) -> dict:
         return client.call("services")
     if args.group == "check":
         return client.check(health)
-    if args.group in ("game", "save") and args.action == "export":
+    if args.group in ("game", "save", "file") and args.action == "export":
         return export_zip(client, args)
     if args.group == "exit":
         return client.call("exit", {})
@@ -1039,7 +1089,7 @@ def run(args: argparse.Namespace) -> dict:
         return client.watch(args.name, args.cursor, args.lines, args.seconds)
     if group == "game" and action in ("data", "logs", "log", "follow"):
         return client.game_files(args.title, action, getattr(args, "name", ""), getattr(args, "lines", 80),
-                                 getattr(args, "cursor", None), getattr(args, "seconds", 0))
+                                 getattr(args, "cursor", None), getattr(args, "seconds", 0), args.dir)
     if group == "file":
         if action == "delete":
             result = client.call("file/delete", {"path": args.name, "recursive": args.recursive})

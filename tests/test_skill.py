@@ -108,7 +108,7 @@ class SkillTest(unittest.TestCase):
         self.library = True
         self.pending = False
         self.game_version = "1.0"
-        self.version = "0.5.1"
+        self.version = "0.5.2"
         self.single_endpoint = True
         self.receipt = {}
         self.job = {}
