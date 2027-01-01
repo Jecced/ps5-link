@@ -14,7 +14,7 @@ description: 通过局域网 PS5 Link 管理 PS5 游戏、文件、日志、存�
 普通数据用绝对路径，如 `/data/savagewind`。无须游戏编号。单个文件名指工作区。
 
 - `file list 目录` 列出内容，`file stat 路径` 查权限，`file info 文件` 查摘要。
-- `file put 远程路径 本地文件 [--mode 0644]` 新建或备份后替换普通数据。只新建加 `--new-only`，只替换加 `--replace [旧摘要]`。工作区只新建。替换 `eboot.bin` 需游戏退出并指定 `--replace`。
+- `file put 远程路径 本地文件 [--mode 0644]` 新建或备份后替换普通数据。只新建加 `--new-only`，只替换加 `--replace [旧摘要]`。工作区只新建。替换 `eboot.bin` 加 `--replace`。只需目标游戏退出，其他游戏可继续运行。
 - 上传中断后在原客户端重跑相同的 `file put`，`resumed_bytes` 为复用字节数。`file upload-status` 查进度，`file cancel 远程路径` 立即取消本机任务。
 - `file get 远程路径 本地新文件` 下载。持续追加的日志加 `--snapshot` 固定起始长度。`file verify 远程路径 本地文件` 校验当前完整文件。
 - `file move 源 目标` 同卷移动或改名，`file delete 路径` 永久删除，`file chmod 路径 0755` 改权限。递归删除或改权限加 `-R`。

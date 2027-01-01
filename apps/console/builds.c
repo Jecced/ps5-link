@@ -31,19 +31,6 @@ bool build_pending(void) {
     struct stat st;
     return directory_state(BUILDS) < 0 || !lstat(PENDING, &st) || errno != ENOENT;
 }
-static bool idle(const Group *g) {
-    Snapshot s;
-    if (snapshot(&s))
-        return false;
-    if (!s.app)
-        return true;
-    if (!is_title(s.title) || IS(s.title, g->title))
-        return false;
-    for (int i = 0; i < g->count; i++)
-        if (!strcasecmp(strrchr(g->files[i].name, '/') + 1, "eboot.bin"))
-            return false;
-    return true;
-}
 static bool same(const Image *a, const Image *b) {
     return IS(a->sha, b->sha) && a->mode == b->mode && a->bytes == b->bytes;
 }
@@ -201,7 +188,7 @@ static J *problem(const Entry *e, const char *phase, int err) {
 }
 
 /* 在缓存目录完成大文件准备，只在实际发布时临时调整目标父目录。 */
-static J *install(const Entry *e, const Image *from, const Image *to) {
+static J *install(const Group *g, const Entry *e, const Image *from, const Image *to) {
     if (same(from, to))
         return matches(e, to) ? NULL : problem(e, "verify", 0);
     char tmp[512] = "";
@@ -225,6 +212,8 @@ static J *install(const Entry *e, const Image *from, const Image *to) {
     J *fail = prepare_parent(&parent, e->name, 0300, &e->parent);
     if (!fail && !matches(e, from))
         fail = problem(e, "compare_original", 0);
+    if (!fail && !title_idle(g->title))
+        fail = problem(e, "game_state", 0);
 #ifdef PSL_TEST
     if (!fail && !access(STATE "/test-build-rename-denied", F_OK) && strstr(e->relative, "user/"))
         fail = problem(e, "rename", EACCES);
@@ -263,12 +252,12 @@ static J *restore(const Group *g) {
     J *first = NULL;
     for (int i = g->count - 1; i >= 0; i--) {
         const Entry *e = g->files + i;
-        if (!idle(g))
+        if (!title_idle(g->title))
             return first ? first : problem(e, "game_state", 0);
         if (matches(e, &e->before))
             continue;
         J *fault =
-            matches(e, &e->after) ? install(e, &e->after, &e->before) : problem(e, "rollback_conflict", 0);
+            matches(e, &e->after) ? install(g, e, &e->after, &e->before) : problem(e, "rollback_conflict", 0);
         if (!first)
             first = fault;
         else
@@ -305,7 +294,7 @@ static J *commit_group(Group *g, const char *action) {
     }
     if (!space_for(STATE, largest))
         return error_msg("space", "发布临时空间不足");
-    if (!idle(g) || different(g, true) || build_pending())
+    if (!title_idle(g->title) || different(g, true) || build_pending())
         return error_msg("conflict", "游戏状态或原文件已变化，未发布");
     J *journal = describe(g, action);
     STR(journal, "snapshot", id);
@@ -320,7 +309,7 @@ static J *commit_group(Group *g, const char *action) {
     J *fault = NULL;
     for (int i = 0; i < g->count && !fault; i++) {
         Entry *e = g->files + i;
-        fault = idle(g) ? install(e, &e->before, &e->after) : problem(e, "game_state", 0);
+        fault = title_idle(g->title) ? install(g, e, &e->before, &e->after) : problem(e, "game_state", 0);
 #ifdef PSL_TEST
         if (!fault && i == 0 && !access(STATE "/test-build-stop", F_OK))
             return unconfirmed("模拟进程中断");
@@ -416,7 +405,7 @@ static J *execute_build(Request *r, const J *doc, Group *g, enum Action op) {
         STR(out, "snapshot", strval(doc, "snapshot"));
         return out;
     }
-    if (!idle(g) || appearance_pending() || save_protection_active())
+    if (!title_idle(g->title) || appearance_pending() || save_protection_active())
         return error_msg("busy", "请先退出目标游戏并完成待恢复操作");
     J *reply = NULL;
     bool changed = false;

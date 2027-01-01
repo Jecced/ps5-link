@@ -80,13 +80,44 @@ static bool text_ok(const char *s) {
             return false;
     return true;
 }
-/* 仅更新已存在的 PS4 字符串槽，保留原偏移、容量和其他元数据。 */
-static bool sfo_title(unsigned char *b, size_t n, const char *title, const char *lang, const char *label) {
+/* 读取 PS4 标题编号时与外观编辑共用同一套表项边界检查。 */
+static bool sfo_fields(unsigned char *b, size_t n, char id[10], const char *want, unsigned char **selected) {
     if (n < 20 || memcmp(b, "\0PSF", 4))
         return false;
     size_t keys = le(b + 8), values = le(b + 12), count = le(b + 16);
     if (count > 512 || keys < 20 + 16 * count || values <= keys || values >= n)
         return false;
+    bool matched = false;
+    for (size_t i = 0; i < count; i++) {
+        unsigned char *e = b + 20 + 16 * i;
+        size_t off = keys + (le(e) & 65535), val = values + le(e + 12), size = le(e + 4), cap = le(e + 8);
+        if (off >= values || !memchr(b + off, 0, values - off) || val > n || size > cap || cap > n - val)
+            return false;
+        const char *key = (char *)b + off;
+        if (IS(key, "TITLE_ID")) {
+            if (matched || size != 10 || b[val + 9] || !is_title((char *)b + val))
+                return false;
+            memcpy(id, b + val, 10);
+            matched = true;
+        }
+        if (want && IS(key, want)) {
+            if (*selected || (le(e) >> 16) != 0x204 || !size || b[val + size - 1])
+                return false;
+            *selected = e;
+        }
+    }
+    return matched;
+}
+bool read_sfo_id(const char *path, char id[10]) {
+    size_t n;
+    unsigned char *b = load_bytes(path, &n);
+    bool ok = b && sfo_fields(b, n, id, NULL, NULL);
+    free(b);
+    return ok;
+}
+
+/* 仅更新已存在的 PS4 字符串槽，保留原偏移、容量和其他元数据。 */
+static bool sfo_title(unsigned char *b, size_t n, const char *title, const char *lang, const char *label) {
     const char *want = IS(lang, "default")   ? "TITLE"
                        : IS(lang, "zh-Hans") ? "TITLE_11"
                        : IS(lang, "zh-Hant") ? "TITLE_10"
@@ -96,26 +127,10 @@ static bool sfo_title(unsigned char *b, size_t n, const char *title, const char 
     if (!want)
         return false;
     unsigned char *entry = NULL;
-    bool matched = false;
-    for (size_t i = 0; i < count; i++) {
-        unsigned char *e = b + 20 + 16 * i;
-        size_t off = keys + (le(e) & 65535), val = values + le(e + 12), size = le(e + 4), cap = le(e + 8);
-        if (off >= values || !memchr(b + off, 0, values - off) || val > n || size > cap || cap > n - val)
-            return false;
-        const char *key = (char *)b + off;
-        if (IS(key, "TITLE_ID")) {
-            if (matched || size != 10 || memcmp(b + val, title, 10))
-                return false;
-            matched = true;
-        }
-        if (IS(key, want)) {
-            if (entry || (le(e) >> 16) != 0x204 || cap < strlen(label) + 1 || !size || b[val + size - 1])
-                return false;
-            entry = e;
-        }
-    }
-    if (!matched || !entry)
+    char id[10];
+    if (!sfo_fields(b, n, id, want, &entry) || !IS(id, title) || !entry || le(entry + 8) < strlen(label) + 1)
         return false;
+    size_t values = le(b + 12), count = le(b + 16);
     size_t len = strlen(label) + 1, at = values + le(entry + 12);
     for (size_t i = 0; i < count; i++) {
         unsigned char *e = b + 20 + 16 * i;

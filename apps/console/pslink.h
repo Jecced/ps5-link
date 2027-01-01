@@ -25,7 +25,7 @@
 #include "cJSON.h"
 #include "sha-256.h"
 
-#define VERSION "0.5.4"
+#define VERSION "0.5.5"
 #define API "/v1/"
 #define PORT_DEFAULT 9230
 #ifdef PSL_TEST
@@ -109,6 +109,8 @@ bool pm_ready(void);
 bool sm_ready(const char *capability);
 int snapshot(Snapshot *s);
 bool game_idle(void);
+bool title_idle(const char *target);
+bool read_sfo_id(const char *path, char id[10]);
 bool save_protection_active(void);
 bool appearance_pending(void);
 J *appearance_api(Request *r);

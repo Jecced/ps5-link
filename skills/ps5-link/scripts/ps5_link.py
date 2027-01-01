@@ -906,7 +906,7 @@ def switch_build(client: Link, source: Path) -> dict:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.4")
+    p = argparse.ArgumentParser(description="通过单个局域网端口调用 PS5 Link v0.5.5")
     p.add_argument("--ps5", default=os.environ.get("PS5_LINK"), metavar="IP:PORT")
     p.add_argument("--timeout", type=int, default=60)
     groups = p.add_subparsers(dest="group", required=True)

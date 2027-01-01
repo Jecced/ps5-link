@@ -84,7 +84,7 @@ class FullFlow(unittest.TestCase):
                 path.unlink()
 
     def test_01_health_and_game(self):
-        self.assertEqual(self.call("health")["version"], "0.5.4")
+        self.assertEqual(self.call("health")["version"], "0.5.5")
         services = self.call("services")
         self.assertTrue(services["payload_manager"] and services["game_library"])
         self.assertEqual([x["title"] for x in self.call("game", "list")["games"]], [TITLE])
@@ -662,8 +662,114 @@ class FullFlow(unittest.TestCase):
         os.link(src,base/"hard")
         self.rejected("file/delete",{"path":path,"recursive":True},"input")
 
+    def test_06n_resume_target_started(self):
+        name = f"/data/homebrew/{TITLE}/resume/eboot.bin"
+        program = self.fixture.base / name[1:]
+        program.parent.mkdir(parents=True)
+        program.write_bytes(b"original")
+        raw = dict(name=name, previous=hashlib.sha256(b"original").hexdigest(),
+                   bytes=6, sha256=hashlib.sha256(b"update").hexdigest())
+        token = self.client.call("file/begin", raw)["upload"]
+        self.client.call("file/part", dict(upload=token, offset=0, data=b"up".hex()))
+        running = self.execute("game", "launch", TITLE)
+        try:
+            self.rejected("file/begin", raw, "busy")
+            self.assertFalse(self.call("file", "upload-status")["active"])
+            self.assertEqual(program.read_bytes(), b"original")
+        finally:
+            self.execute("game", "close", TITLE, "--session", str(running["session"]))
+
+    def test_06n_other_program(self):
+        base = self.fixture.base
+        path = "/data/homebrew/CUSA81651/batch"
+        dest = f"/data/homebrew/{TITLE}/incoming"
+        folder = base / path[1:]
+        folder.mkdir(parents=True)
+        (base / dest[1:]).mkdir(parents=True)
+        program = path + "/eboot.bin"
+        (folder / "eboot.bin").write_bytes(b"old")
+        src = base / "other.sample"
+        src.write_bytes(b"new")
+        running = self.execute("game", "launch", TITLE)
+        try:
+            self.assertTrue(self.call("file", "put", program, src, "--replace", "--mode", "0755")["verified"])
+            self.assertEqual((folder / "eboot.bin").read_bytes(), b"new")
+            self.call("file", "chmod", path, "0700", "-R")
+            self.rejected("file/move", {"name":program, "destination":dest+"/eboot.bin"}, "busy")
+            self.rejected("file/move", {"name":path, "destination":dest+"/batch"}, "busy")
+            self.call("file", "move", program, path+"/other")
+            self.call("file", "move", path+"/other", program)
+            self.call("file", "move", path, path+"2")
+            self.call("file", "delete", path+"2", "-R")
+            self.assertEqual(self.call("game", "status")["session"], running["session"])
+        finally:
+            self.execute("game", "close", TITLE, "--session", str(running["session"]))
+
+    def test_06n_build_target(self):
+        base = self.fixture.base
+        other = "PPSA81651"
+        folder = base / "data/homebrew" / other
+        folder.mkdir(parents=True)
+        program = folder / "eboot.bin"
+        program.write_bytes(b"old")
+        (base / "p.sample").write_bytes(b"new")
+        (base / "c.sample").write_bytes(b"config")
+        man = base / "target.json"
+        def emit(title):
+            man.write_text(json.dumps(dict(title=title, label="other", root="homebrew", files=[
+                dict(local="p.sample", path="eboot.bin", mode="0755"),
+                dict(local="c.sample", path="other.ini")])), encoding="utf-8")
+        running = self.execute("game", "launch", TITLE)
+        try:
+            emit(other)
+            snap = self.call("build", "switch", man)["snapshot"]
+            self.assertEqual(program.read_bytes(), b"new")
+            self.assertTrue(self.call("build", "rollback", snap)["verified"])
+            self.assertEqual(program.read_bytes(), b"old")
+            self.assertTrue(self.call("build", "use", snap)["verified"])
+            self.assertTrue(self.call("build", "verify", snap)["verified"])
+            emit(TITLE)
+            active = folder.parent / TITLE / "eboot.bin"
+            active.parent.mkdir(exist_ok=True)
+            if not active.exists():
+                active.write_bytes(b"active")
+            original = active.read_bytes()
+            self.assertEqual(self.call("build", "switch", man, code=4)["code"], "busy")
+            self.assertEqual(active.read_bytes(), original)
+            self.assertFalse((active.parent / "other.ini").exists())
+            self.assertEqual(self.call("game", "status")["session"], running["session"])
+        finally:
+            self.execute("game", "close", TITLE, "--session", str(running["session"]))
+
+    def test_06n_program_metadata(self):
+        import struct
+        name = "/data/custom title/eboot.bin"
+        program = self.fixture.base / name[1:]
+        meta = program.parent / "sce_sys"
+        meta.mkdir(parents=True)
+        program.write_bytes(b"mock")
+        running = self.execute("game", "launch", TITLE)
+        try:
+            args = ("file", "chmod", name, "0755")
+            program.chmod(0o644)
+            self.assertEqual(self.call(*args, code=4)["code"], "busy")
+            param = meta / "param.json"
+            param.write_text(json.dumps({"titleId":TITLE}), encoding="utf-8")
+            self.assertEqual(self.call(*args, code=4)["code"], "busy")
+            param.write_text(json.dumps({"titleId":"PPSA81652"}), encoding="utf-8")
+            self.call(*args)
+            param.unlink()
+            sfo = struct.pack("<4sIIIIHHIII", b"\0PSF", 257, 36, 48, 1, 0, 0x204, 10, 10, 0)
+            (meta / "param.sfo").write_bytes(sfo + b"TITLE_ID\0\0\0\0" + NEW.encode() + b"\0")
+            self.call("file", "chmod", name, "0644")
+            self.call("file", "move", "/data/custom title", "/data/renamed title")
+            self.call("file", "delete", "/data/renamed title", "-R")
+            self.assertFalse((self.fixture.base / "data/renamed title").exists())
+        finally:
+            self.execute("game", "close", TITLE, "--session", str(running["session"]))
+
     def test_06n_game_program_and_legacy_delete(self):
-        path = f"/data/games/{NEW}/samples"
+        path = f"/data/games/{TITLE}/samples"
         base = self.fixture.base / path[1:]
         base.mkdir(parents=True)
         (base/"eboot.bin").write_bytes(b"mock")

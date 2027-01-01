@@ -35,6 +35,58 @@ static bool path_part(const char *s) {
 static bool game_program(const char *name) {
     return *name == '/' && !strcasecmp(strrchr(name, '/') + 1, "eboot.bin");
 }
+/* 只接受完整标题目录名。自定义目录可用主程序旁的游戏元数据识别。 */
+static bool program_title(const char *name, const char *source, char id[10]) {
+    const char *leaf = strrchr(name, '/');
+    if (!leaf || strlen(name) >= 510)
+        return false;
+    id[0] = 0;
+    for (const char *p = name + 1; p < leaf;) {
+        const char *end = strchr(p, '/');
+        if (end - p == 9) {
+            char part[10] = {0};
+            for (int i = 0; i < 9; i++)
+                part[i] = (char)toupper((unsigned char)p[i]);
+            if (is_title(part)) {
+                if (*id && !IS(id, part))
+                    return false;
+                memcpy(id, part, sizeof(part));
+            }
+        }
+        p = end + 1;
+    }
+    if (*id)
+        return true;
+    /* 整个目录移动时，随主程序迁移的元数据仍位于原目录。 */
+    if (source) {
+        name = source;
+        leaf = strrchr(name, '/');
+    }
+    char meta[512], path[512];
+    int len = (int)(leaf - name);
+    if (path_format(meta, sizeof(meta), "%.*s/sce_sys/param.json", len, name) &&
+        game_path(path, meta, false) && regular_file(path, NULL)) {
+        J *doc = read_json(path);
+        const char *title = strval(doc, "titleId");
+        bool ok = is_title(title);
+        if (ok)
+            memcpy(id, title, 10);
+        DROP(doc);
+        return ok;
+    }
+    return path_format(meta, sizeof(meta), "%.*s/sce_sys/param.sfo", len, name) &&
+           game_path(path, meta, false) && read_sfo_id(path, id);
+}
+static bool program_idle_at(const char *name, const char *source) {
+    if (!game_program(name))
+        return true;
+    char id[10];
+    return title_idle(program_title(name, source, id) ? id : NULL);
+}
+static bool program_idle(const char *name) {
+    return program_idle_at(name, NULL);
+}
+
 /* 存储卷根可浏览。服务状态和管理器配置仍由各自接口维护。 */
 static bool volume_root(const char *name) {
     if (IS(name, "/data"))
@@ -130,7 +182,11 @@ void object_tag(const struct stat *st, char tag[65]) {
 
 /* 先完整枚举、排序并绑定对象清单。只持有一个目录句柄，避免深目录耗尽栈或描述符。 */
 static int tree_order(const void *a, const void *b) {
-    return strcmp(((const TreeItem *)a)->name, ((const TreeItem *)b)->name);
+    const TreeItem *left = a, *right = b;
+    /* 删除和改权限按逆序执行，先处理主程序，避免提前移除或封闭 sce_sys。 */
+    bool x = S_ISREG(left->st.st_mode) && game_program(left->name);
+    bool y = S_ISREG(right->st.st_mode) && game_program(right->name);
+    return x == y ? strcmp(left->name, right->name) : x ? 1 : -1;
 }
 static bool valid_mode(const char *s) {
     return strlen(s) == 4 && s[0] == '0' && strspn(s, "01234567") == 4;
@@ -244,7 +300,7 @@ static J *delete_items(TreeItem *items, int count, int dirs, double bytes, bool 
         TreeItem *it = items + i;
         bool dir = S_ISDIR(it->st.st_mode);
         if (!resolve_item(it->name, path, &now) || !matches_entry(it, &now, removed > 0) ||
-            (game_program(it->name) && !game_idle()) || (dir ? rmdir(path) : unlink(path))) {
+            !program_idle(it->name) || (dir ? rmdir(path) : unlink(path))) {
             J *e = removed ? unconfirmed("删除中途停止，部分项目已删除，请重新列出目录")
                            : error_msg("conflict", "目标变化、目录非空或主机不允许删除，未删除");
             NUM(e, "removed", removed);
@@ -334,19 +390,28 @@ static J *path_change(Request *r, TreeItem **buffer, bool moving, bool tree) {
             return failure;
     }
     double bytes = 0;
-    bool idle = moving && game_program(to);
+    if (moving && !program_idle(to))
+        return error_msg("busy", "目标游戏正在运行或状态未知，未移动");
     for (int i = 0; i < count; i++) {
         TreeItem *it = items + i;
         if (S_ISDIR(it->st.st_mode))
             dirs++;
         else
             bytes += (double)it->st.st_size;
-        if (game_program(it->name))
-            idle = true;
+        if (game_program(it->name)) {
+            if (!program_idle(it->name))
+                return error_msg("busy", "源游戏正在运行或状态未知，未执行");
+            if (moving && folder) {
+                char destination[512];
+                if (!path_format(destination, sizeof(destination), "%s%s", to,
+                                 it->name + strlen(items->name)))
+                    return error_msg("input", "移动后主程序路径过长");
+                if (!program_idle_at(destination, it->name))
+                    return error_msg("busy", "目标游戏正在运行或状态未知，未移动");
+            }
+        }
         object_tag(&it->st, it->tag);
     }
-    if (idle && !game_idle())
-        return error_msg("busy", "游戏主程序相关变更需要先退出游戏");
     if (!moving)
         return delete_items(items, count, dirs, bytes, tree);
 
@@ -400,7 +465,7 @@ static bool set_one(TreeItem *it, bool undo) {
     if ((undo ? (now.st_mode & 07777) != it->wanted || now.st_uid != it->st.st_uid ||
                     now.st_gid != it->st.st_gid
               : !IS(tag, it->tag)) ||
-        (game_program(it->name) && !game_idle())) {
+        !program_idle(it->name)) {
         if (fd >= 0)
             close(fd);
         return false;
@@ -438,8 +503,8 @@ static J *mode_batch(TreeItem **buffer, bool tree, mode_t mode, mode_t files) {
         object_tag(&entry->st, entry->tag);
         if ((old & 0777) == entry->wanted)
             continue;
-        if (game_program(entry->name) && !game_idle())
-            return error_msg("busy", "主程序权限变更需要先退出游戏");
+        if (!program_idle(entry->name))
+            return error_msg("busy", "目标游戏正在运行或无法核实目标状态，未改权限");
         changes++;
         if (!dir && (entry->wanted & ~old & 0111))
             new_exec++;
@@ -890,6 +955,10 @@ static J *resume_upload(Request *r) {
              ? !IS(strval(b, "previous"), transfer.previous)
              : ITEM(b, "previous") != NULL))
         return error_msg("busy", "另有上传任务，使用 file upload-status 查看进度");
+    if (!program_idle(transfer.name)) {
+        close_upload();
+        return error_msg("busy", "目标游戏已启动或状态未知，已释放暂存任务");
+    }
     char prefix[65], token[33];
     if (!safe_dir(ROOT) || !file_digest(transfer.stage, prefix, &size) || size != transfer.offset) {
         close_upload();
@@ -916,8 +985,8 @@ static J *begin(Request *r, const char *name, const char *path, bool ready) {
     if (game_program(name)) {
         if (!size)
             return error_msg("input", "主程序不能为空");
-        if (!game_idle())
-            return error_msg("busy", "请先退出运行中的游戏，再更新主程序");
+        if (!program_idle(name))
+            return error_msg("busy", "目标游戏正在运行或无法核实目标状态，未更新主程序");
     }
     if (*transfer.token && !expired())
         return error_msg("busy", "已有文件正在上传");
@@ -1034,6 +1103,10 @@ static J *publish_upload(const char *path, bool replace) {
             return error_msg("io", "无法设置暂存文件权限，原件未替换");
         return unconfirmed("新文件已复制，权限未核实，请用 file stat 回查");
     }
+    if (replace && !program_idle(transfer.name)) {
+        close(fd);
+        return error_msg("busy", "目标游戏已启动或状态未知，未替换");
+    }
     if (replace && rename(candidate, path)) {
         int err = errno;
         close(fd);
@@ -1072,8 +1145,8 @@ static J *replace_verified(const char *path) {
     if (!path_for(checked, transfer.name) || !IS(checked, path) || !file_digest(path, hash, NULL) ||
         lstat(path, &st) || (st.st_mode & 07777) != transfer.previous_mode || !IS(hash, transfer.previous)) {
         out = error_msg("conflict", "备份期间原文件发生变化，未替换");
-    } else if (game_program(transfer.name) && !game_idle()) {
-        out = error_msg("busy", "备份期间游戏已启动或状态未知，未替换");
+    } else if (!program_idle(transfer.name)) {
+        out = error_msg("busy", "备份期间目标游戏已启动或状态未知，未替换");
     } else {
         out = publish_upload(path, true);
     }
@@ -1101,9 +1174,9 @@ static J *commit(void) {
         close_upload();
         return error_msg("input", "文件路径无效或已变化");
     }
-    if (game_program(transfer.name) && !game_idle()) {
+    if (!program_idle(transfer.name)) {
         close_upload();
-        return error_msg("busy", "上传期间游戏已启动或状态未知，未发布");
+        return error_msg("busy", "上传期间目标游戏已启动或状态未知，未发布");
     }
     if (*transfer.previous)
         return replace_verified(path);

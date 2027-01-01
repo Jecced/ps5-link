@@ -1,8 +1,8 @@
 # PS5 Link
 
-PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.4 由 PS5 上的一个应用和一份跨平台 Skill 组成。Windows 和 P330 使用相同的三个文件，只需要给 AI 一个 `IP:端口`。不需要 PS5Upload、额外的桌面客户端、常驻代理或 MCP 服务。
+PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.5 由 PS5 上的一个应用和一份跨平台 Skill 组成。Windows 和 P330 使用相同的三个文件，只需要给 AI 一个 `IP:端口`。不需要 PS5Upload、额外的桌面客户端、常驻代理或 MCP 服务。
 
-> **v0.5.4 的变更命令立即执行。** 新版 Skill 可连接 0.5.2、0.5.3 和明确声明兼容协议的主机。旧 Skill 仍会严格匹配版本，升级主机前请先更新调用端。普通游戏数据上传遇到同名文件会自动备份并替换。只想新建时请加 `--new-only`。见[本版验证记录](docs/verification-v0.5.4.md)和[上版真机记录](docs/verification-v0.5.3.md)。
+> **v0.5.5 的变更命令立即执行。** 新版 Skill 可连接 0.5.2、0.5.3 和明确声明兼容协议的主机。旧 Skill 仍会严格匹配版本，升级主机前请先更新调用端。普通游戏数据上传遇到同名文件会自动备份并替换。只想新建时请加 `--new-only`。见[本版验证记录](docs/verification-v0.5.5.md)和[上版真机记录](docs/verification-v0.5.4.md)。
 
 ## 运行条件
 
@@ -13,7 +13,7 @@ PS5 Link 让 AI 在局域网里管理自己的 PS5。v0.5.4 由 PS5 上的一个
 
 ## 第一次使用
 
-把 `PS5-Link-Skill-v0.5.4.zip` 中的 `ps5-link` 整个目录放入 AI 已使用的技能目录。仓库内对应 [skills/ps5-link](skills/ps5-link/SKILL.md)。主机程序和开发工具都不需要复制到电脑的技能目录。
+把 `PS5-Link-Skill-v0.5.5.zip` 中的 `ps5-link` 整个目录放入 AI 已使用的技能目录。仓库内对应 [skills/ps5-link](skills/ps5-link/SKILL.md)。主机程序和开发工具都不需要复制到电脑的技能目录。
 
 ```text
 ps5-link/
@@ -88,7 +88,7 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 
 ## 上传时设置文件权限
 
-`file put 游戏配置 本地文件` 会新建文件，或自动备份并替换同名配置。`--new-only` 限定只新建，`--replace` 限定只替换，还可附加旧文件 SHA-256。工作区默认只新建，替换 `eboot.bin` 须指定 `--replace`。用 `--mode 0644` 指定权限，省略时新文件默认 0600，替换继承原权限。上传、移动、删除、版本切换与回滚都按进程身份处理直接父目录。需要补权限时只调整对应的属主、组或其他用户权限位，随后核对同一目录并恢复。系统拒绝变更时会停止。
+`file put 游戏配置 本地文件` 会新建文件，或自动备份并替换同名配置。`--new-only` 限定只新建，`--replace` 限定只替换，还可附加旧文件 SHA-256。工作区默认只新建，替换 `eboot.bin` 须指定 `--replace`。主程序变更和版本切换只要求目标游戏退出。若有游戏运行而无法识别主程序所属游戏，操作会停止。用 `--mode 0644` 指定权限，省略时新文件默认 0600，替换继承原权限。上传、移动、删除、版本切换与回滚都按进程身份处理直接父目录。需要补权限时只调整对应的属主、组或其他用户权限位，随后核对同一目录并恢复。系统拒绝变更时会停止。
 
 ## 文件和目录权限
 
@@ -124,4 +124,4 @@ python -X utf8 scripts/ps5_link.py --ps5 "IP:端口" game status
 
 ## 开发与验证
 
-参见[架构和构建](docs/design.md)、[测试矩阵](docs/verification-v0.5.4.md)和[贡献流程](CONTRIBUTING.md)。源仓库的 `docs/v0.1.0.md` 保留了旧版 Rust 文件工具说明。v0.5.4 的 Skill 不依赖该工具。
+参见[架构和构建](docs/design.md)、[测试矩阵](docs/verification-v0.5.5.md)和[贡献流程](CONTRIBUTING.md)。源仓库的 `docs/v0.1.0.md` 保留了旧版 Rust 文件工具说明。v0.5.5 的 Skill 不依赖该工具。

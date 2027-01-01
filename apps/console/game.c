@@ -140,6 +140,14 @@ bool game_idle(void) {
     return snapshot(&s) == 0 && !s.app;
 }
 
+/* 比较实际运行实例的标题。切回主界面不会让后台游戏变成已退出。 */
+bool title_idle(const char *target) {
+    Snapshot s;
+    if (snapshot(&s))
+        return false;
+    return !s.app || (is_title(target) && *s.title && !IS(s.title, target));
+}
+
 static J *status_json(const char *action, const Snapshot *s) {
     J *obj = success(action);
     STR(obj, "title", s->title);
